@@ -2610,6 +2610,12 @@ def _add_dragon_args(parser):
     group.add_argument('--mamba3-state-q16-chunk', type=int, default=None, choices=[32, 64, 128, 256],
                        help='Tokens between two Q16 state quantizations (the forward chunk; default 256). '
                        'Sets M3_STATE_Q16_CHUNK.')
+    group.add_argument('--scalable-softmax-max-pos', type=int, default=0,
+                       help='Scalable softmax: clamp the position in s*log(pos) at this value, independently of the '
+                            'attention window (0: clamp at the left attention window, the historical behaviour). '
+                            'vLLM (Olala) clamps at config.sliding_window_size and applies no window mask: for '
+                            'train/inference consistency beyond the window, run Megatron with no window '
+                            '(--slw-end 0) and --scalable-softmax-max-pos <the window the model was trained with>.')
     # (todo, p-state-passing, not implemented yet)
     group.add_argument('--intra-doc-masking', action='store_true')
     group.add_argument('--training-sequence-length', type=int, default=2048)
