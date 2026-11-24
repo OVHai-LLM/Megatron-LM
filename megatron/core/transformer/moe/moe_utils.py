@@ -855,6 +855,11 @@ def topk_routing_with_score_function(
     assert not (
         fused and precomputed_indices is not None
     ), "precomputed_indices is not supported with the fused top-k score function."
+    if fused and router_replay is not None and router_replay.router_replay_action is not None:
+        # The fused TE kernel picks its own top-k and never consults the router replay: with
+        # --moe-router-fusion, recording/replaying (R3, RL train/inference routing consistency)
+        # was silently a no-op. Take the unfused path whenever a replay action is set.
+        fused = False
     if fused:
         if not HAVE_TE or fused_topk_with_score_function is None:
             raise ValueError(
