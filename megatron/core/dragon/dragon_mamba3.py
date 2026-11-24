@@ -87,6 +87,11 @@ def _check_mamba3_sm100_path(q, k, v, mimo_out, z, D, angles, chunk_size, rotary
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             print(f"[dragon] Mamba-3 MIMO kernels: {'OVHai sm100 tcgen05' if ok else 'TileLang fallback (' + why + ')'}",
                   flush=True)
+            q16 = os.environ.get("M3_STATE_Q16", "0").strip().lower() not in ("", "0", "off", "false", "no")
+            if q16:
+                print(f"[dragon] Mamba-3 SSM state: Q16 simulated (M3_STATE_Q16, every "
+                      f"{os.environ.get('M3_STATE_Q16_CHUNK', '256')} tokens)"
+                      + ("" if ok else " -- NOT simulated on the TileLang fallback"), flush=True)
     if require and not ok:
         raise RuntimeError(f"DRAGON_REQUIRE_FAST_KERNELS=1 but Mamba-3 would use the TileLang fallback: {why}")
 

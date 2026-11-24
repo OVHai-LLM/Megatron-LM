@@ -426,6 +426,13 @@ def tuple_type(x):
 
 def validate_args(args, defaults={}):
 
+    # Dragon Mamba-3 Q16 state simulation: mamba_ssm's sm100 kernels read M3_STATE_Q16 at every call (an
+    # M3_STATE_Q16 exported by the launcher works without the flag).
+    if getattr(args, 'mamba3_state_q16', False):
+        os.environ['M3_STATE_Q16'] = '1'
+    if getattr(args, 'mamba3_state_q16_chunk', None):
+        os.environ['M3_STATE_Q16_CHUNK'] = str(args.mamba3_state_q16_chunk)
+
     # Prep for checkpoint conversion.
     if args.ckpt_convert_format is not None:
         assert args.ckpt_convert_save is not None
@@ -2595,6 +2602,14 @@ def _add_dragon_args(parser):
                             '(its backends: FA3, cuDNN...), or FlashAttention-4 directly (Blackwell: '
                             'TE disables its cuDNN and FA4 backends under --softcap-attn).')
     group.add_argument('--scalable-softmax', action='store_true')
+    group.add_argument('--mamba3-state-q16', action='store_true',
+                       help='Quantization-aware training of the Mamba-3 SSM state: the state carried between the '
+                       'sm100 kernels\' chunks is stored as Q16 (int16 mantissas + one fp32 scale per 64 values, '
+                       'the vLLM OLALA_SSM_Q16 format), straight-through gradients. Sets M3_STATE_Q16=1 '
+                       '(mamba_ssm sm100/q16.py).')
+    group.add_argument('--mamba3-state-q16-chunk', type=int, default=None, choices=[32, 64, 128, 256],
+                       help='Tokens between two Q16 state quantizations (the forward chunk; default 256). '
+                       'Sets M3_STATE_Q16_CHUNK.')
     # (todo, p-state-passing, not implemented yet)
     group.add_argument('--intra-doc-masking', action='store_true')
     group.add_argument('--training-sequence-length', type=int, default=2048)
