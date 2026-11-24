@@ -2612,7 +2612,8 @@ def _add_dragon_args(parser):
                        'Sets M3_STATE_Q16_CHUNK.')
     group.add_argument('--scalable-softmax-max-pos', type=int, default=0,
                        help='Scalable softmax: clamp the position in s*log(pos) at this value, independently of the '
-                            'attention window (0: clamp at the left attention window, the historical behaviour). '
+                            'attention window (0: clamp at the left attention window, the historical behaviour; '
+                            '-1: no clamp, log(pos) grows indefinitely, as vLLM with sliding_window_size=0). '
                             'vLLM (Olala) clamps at config.sliding_window_size and applies no window mask: for '
                             'train/inference consistency beyond the window, run Megatron with no window '
                             '(--slw-end 0) and --scalable-softmax-max-pos <the window the model was trained with>.')

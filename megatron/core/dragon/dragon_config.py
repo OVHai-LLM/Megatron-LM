@@ -252,7 +252,7 @@ class DragonConfig(TransformerConfig):
 
     scalable_softmax: bool = True
     scalable_softmax_max_pos: int = 0
-    """Clamp of the position in the scalable-softmax factor s*log(pos); 0: the left attention window."""
+    """Clamp of the position in the scalable-softmax factor s*log(pos); 0: the left attention window; < 0: no clamp."""
 
     p_state_passing: float = 0.
     """ GDN """

@@ -936,7 +936,8 @@ class DiffAttentionV2(MegatronModule, ABC):
                 position_ids = torch.arange(start_pos+1, start_pos+T+1, dtype=torch.long, device=query.device) # (T,)
             pos_shape = (query.size(0),) + (1,) * (query.dim() - 1)
             pos = (position_ids.to(torch.float32).view(*pos_shape))
-            clamp = self.config.scalable_softmax_max_pos if self.config.scalable_softmax_max_pos > 0 else wsize
+            mp = self.config.scalable_softmax_max_pos  # > 0: clamp there; 0: at the left window; < 0: never
+            clamp = mp if mp > 0 else (0 if mp < 0 else wsize)
             log_pos = pos.log() if clamp <= 0 else torch.clamp_max(pos, clamp).log()
             query = (self.softmax_scaler * log_pos) * query
 
