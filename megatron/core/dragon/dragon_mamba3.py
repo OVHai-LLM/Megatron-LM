@@ -66,6 +66,9 @@ except Exception:
 _M3_PATH_REPORTED = False
 
 
+_M3_PATH_CHECKED = set()
+
+
 def _check_mamba3_sm100_path(q, k, v, mimo_out, z, D, angles, chunk_size, rotary_dim_divisor, dtype, cu_seqlens):
     """Report (once) whether mamba3_mimo will take the OVHai sm100 tcgen05 kernels or fall back to TileLang.
 
@@ -75,6 +78,14 @@ def _check_mamba3_sm100_path(q, k, v, mimo_out, z, D, angles, chunk_size, rotary
     require = os.environ.get("DRAGON_REQUIRE_FAST_KERNELS", "0") == "1"
     if _M3_PATH_REPORTED and not require:
         return
+    # config_ok depends only on shapes / dtypes / strides / whether cu_seqlens is set, and its bool() is a
+    # host sync (cudaStreamSynchronize): check each configuration once, not on every layer call.
+    key = tuple((tuple(t.shape), tuple(t.stride()), t.dtype) if isinstance(t, torch.Tensor) else t
+                for t in (q, k, v, mimo_out, z, D, angles, chunk_size, rotary_dim_divisor, dtype)) + (
+        cu_seqlens is None,)
+    if key in _M3_PATH_CHECKED:
+        return
+    _M3_PATH_CHECKED.add(key)
     try:
         from mamba_ssm.ops.cuda.mamba3.sm100 import common as _sm100
         cu = None if cu_seqlens is None else cu_seqlens.to(torch.int32)
@@ -618,8 +629,19 @@ class FastMamba3(MegatronModule):
                 0, L + 1, self.config.artificial_seq_len,
                 device=x.device, dtype=torch.int32,
             )
-            cu_seqlens = window_boundaries if cu_seqlens is None else \
-                torch.unique(torch.cat([window_boundaries, cu_seqlens]), sorted=True)
+            if cu_seqlens is None:
+                cu_seqlens = window_boundaries
+            else:
+                # torch.unique is a host sync: merge once per microbatch (every Mamba-3 layer of the
+                # microbatch gets the same boundaries: windows U documents; the attention layers' own
+                # merge of cu_seqlens_q is idempotent with it).
+                cache_key = (L, self.config.artificial_seq_len)
+                cached = getattr(packed_seq_params, "_dragon_m3_cu_seqlens", None)
+                if cached is not None and cached[0] == cache_key:
+                    cu_seqlens = cached[1]
+                else:
+                    cu_seqlens = torch.unique(torch.cat([window_boundaries, cu_seqlens]), sorted=True)
+                    packed_seq_params._dragon_m3_cu_seqlens = (cache_key, cu_seqlens)
         assert cu_seqlens is None or b_size == 1, (
             "Mamba-3 cu_seqlens path requires micro batch size 1 at the kernel "
             f"(got batch={b_size}); pack sequences instead of batching."

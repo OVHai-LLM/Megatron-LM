@@ -756,7 +756,10 @@ class DiffAttentionV2(MegatronModule, ABC):
         # =====================
         # complete slw
         # =====================
-        if self.config.artificial_seq_len > 0:
+        # The merge below rewrites packed_seq_params in place and is idempotent: apply it once per
+        # microbatch (torch.unique is a host sync; it ran twice in every attention layer).
+        slw_key = (query.size(0), window_size[0] if window_size is not None else 0, self.config.artificial_seq_len)
+        if self.config.artificial_seq_len > 0 and getattr(packed_seq_params, "_dragon_slw_key", None) != slw_key:
             assert packed_seq_params is not None, "Packed sequence parameters must be provided for complete SLW."
             assert window_size is not None, "Window size must be provided for complete SLW."
             
@@ -790,6 +793,7 @@ class DiffAttentionV2(MegatronModule, ABC):
             # Calculate position IDs and expand to batch size
             # position_ids usually still needs to be (b, L) for embedding layers
             packed_seq_params.position_ids = (seq_range - chunk_starts).unsqueeze(0).expand(b, -1)
+            packed_seq_params._dragon_slw_key = slw_key
 
 
             nvtx_range_pop(suffix="artificial_seq_len")
