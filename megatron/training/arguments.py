@@ -432,6 +432,8 @@ def validate_args(args, defaults={}):
         os.environ['M3_STATE_Q16'] = '1'
     if getattr(args, 'mamba3_state_q16_chunk', None):
         os.environ['M3_STATE_Q16_CHUNK'] = str(args.mamba3_state_q16_chunk)
+    if getattr(args, 'lce_fp32_logits', False):
+        os.environ['DRAGON_LCE_FP32_LOGITS'] = '1'
 
     # Prep for checkpoint conversion.
     if args.ckpt_convert_format is not None:
@@ -2607,6 +2609,10 @@ def _add_dragon_args(parser):
                        'sm100 kernels\' chunks is stored as Q16 (int16 mantissas + one fp32 scale per 64 values, '
                        'the vLLM OLALA_SSM_Q16 format), straight-through gradients. Sets M3_STATE_Q16=1 '
                        '(mamba_ssm sm100/q16.py).')
+    group.add_argument('--lce-fp32-logits', action='store_true',
+                       help='--quack-chunked-lce with fp32 logits (the GEMM accumulator, not rounded to bf16): '
+                       'per-token log-probs as vLLM computes them with OLALA_LM_HEAD_FP32=1 (RL train / '
+                       'inference consistency). Sets DRAGON_LCE_FP32_LOGITS=1.')
     group.add_argument('--mamba3-state-q16-chunk', type=int, default=None, choices=[32, 64, 128, 256],
                        help='Tokens between two Q16 state quantizations (the forward chunk; default 256). '
                        'Sets M3_STATE_Q16_CHUNK.')

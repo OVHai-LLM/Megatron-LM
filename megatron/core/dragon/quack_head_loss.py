@@ -49,6 +49,53 @@ except ImportError:  # pragma: no cover
 
 IGNORE_INDEX = -100
 ZERO_SUM_FIX = os.environ.get("DRAGON_LCE_ZERO_SUM", "1") == "1"
+
+
+def fp32_logits_enabled() -> bool:
+    """DRAGON_LCE_FP32_LOGITS=1 (or --lce-fp32-logits): the logits of each chunk are the GEMM's fp32
+    accumulator, not rounded to bf16, so the per-token log-probs are those of fp32 logits (vLLM with
+    OLALA_LM_HEAD_FP32=1). bf16 logits move a log-prob by 0.0125 on average (one bf16 ulp of a logit
+    is up to 0.06), a large part of the trainer / sampler mismatch in RL. The softmax gradient is then
+    rounded to bf16 for the dx / dW GEMMs as before. Read at every call."""
+    return os.environ.get("DRAGON_LCE_FP32_LOGITS", "0") == "1"
+
+
+def _chunked_lce_fwd_fp32(x, weight, target, chunk_size, ignore_index, tuned=True, need_dx=True, need_dw=True):
+    """_chunked_lce_fwd_zero_sum with fp32 logits: per chunk, logits = x @ W^T with fp32 output, the
+    cross entropy (and its dlogits, in place) in fp32, the zero-sum target-column fix, then dlogits
+    rounded to bf16 for the dx / dW GEMMs (one extra [chunk, V] fp32 buffer: 2.5 GB at chunk 4096)."""
+    BL, V = x.shape[0], weight.shape[0]
+    loss = torch.empty(BL, device=x.device, dtype=torch.float32)
+    logits32 = torch.empty((min(chunk_size, BL), V), device=x.device, dtype=torch.float32)
+    need_grad = need_dx or need_dw
+    dl16_buf = torch.empty((min(chunk_size, BL), V), device=x.device, dtype=x.dtype) if need_grad else None
+    dx = torch.empty_like(x) if need_dx else None
+    num_chunks = (BL + chunk_size - 1) // chunk_size
+    dw = torch.empty_like(weight, dtype=torch.float32) if need_dw and num_chunks > 1 else None
+    last_dlogits = last_x = None
+    for i, start in enumerate(range(0, BL, chunk_size)):
+        end = min(start + chunk_size, BL)
+        x_c, t_c = x[start:end], target[start:end]
+        z = logits32[: end - start]
+        torch.mm(x_c, weight.mT, out_dtype=torch.float32, out=z)
+        cross_entropy_fwd_out(z, t_c, None, loss[start:end], None, z, None, ignore_index)  # dlogits in place
+        if not need_grad:
+            continue
+        if ZERO_SUM_FIX:
+            _fix_target_column_(z, t_c, loss[start:end], ignore_index)
+        dl = dl16_buf[: end - start]
+        dl.copy_(z)
+        if need_dx:
+            torch.mm(dl, weight, out=dx[start:end])
+        if not need_dw:
+            continue
+        if i == num_chunks - 1:
+            last_dlogits, last_x = dl, x_c
+        elif i == 0:
+            gemm(dl.T, x_c, out=dw, tuned=tuned)
+        else:
+            gemm_add_inplace(dl.T, x_c, dw, tuned=tuned)
+    return loss, dx, dw, last_dlogits, last_x
 _SMALL_LOSS = 1e-4
 
 
@@ -123,7 +170,10 @@ class _SeqParallelChunkedLCE(torch.autograd.Function):
         # (grad mode is off inside forward; needs_input_grad says what backward will want)
         need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         w_full = _all_gather_dim0(weight_shard.to(x.dtype), tp_group)  # [V, h]
-        fwd = _chunked_lce_fwd_zero_sum if ZERO_SUM_FIX else chunked_linear_cross_entropy_fwd
+        if fp32_logits_enabled():
+            fwd = _chunked_lce_fwd_fp32
+        else:
+            fwd = _chunked_lce_fwd_zero_sum if ZERO_SUM_FIX else chunked_linear_cross_entropy_fwd
         loss, dx, dw, last_dlogits, last_x = fwd(
             x, w_full, target, chunk_size, IGNORE_INDEX, tuned=True, need_dx=need_dx, need_dw=need_dw)
         del w_full
