@@ -158,10 +158,47 @@ def print_datetime(string):
     time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     print_rank_0(f'[{string}] datetime: {time_str} ')
 
+# Dragon with packed sequences (intra-document masking): the attention FLOPs of an iteration are
+# those of its documents, not of one causal sequence per pack. forward_step (pretrain_dragon.py) adds
+# each micro-batch's causal query-key pairs, sum over documents of n (n + 1) / 2, and train() turns
+# them into args._dragon_attn_pairs (summed over data-parallel ranks) once per iteration, which
+# dragon_flops() uses instead of seq_length^2 / 2 per sequence. On SFT packs of short conversations the
+# formula overstates the attention FLOPs ~3x at 4k tokens and ~90x at 128k.
+_DRAGON_ATTN_PAIRS = None
+
+
+def dragon_count_attention_pairs(cu_seqlens):
+    """Add one micro-batch's causal query-key pairs (cu_seqlens: document boundaries)."""
+    global _DRAGON_ATTN_PAIRS
+    n = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
+    pairs = (n * (n + 1) // 2).sum()
+    _DRAGON_ATTN_PAIRS = pairs if _DRAGON_ATTN_PAIRS is None else _DRAGON_ATTN_PAIRS + pairs
+
+
+def _dragon_take_attention_pairs():
+    """The pairs counted since the last call, over every data-parallel rank (None if none counted)."""
+    global _DRAGON_ATTN_PAIRS
+    flag = torch.tensor([0 if _DRAGON_ATTN_PAIRS is None else 1], device="cuda", dtype=torch.int64)
+    torch.distributed.all_reduce(flag, group=mpu.get_data_parallel_group())
+    if flag.item() == 0:
+        return None
+    pairs = (_DRAGON_ATTN_PAIRS if _DRAGON_ATTN_PAIRS is not None
+             else torch.zeros((), device="cuda", dtype=torch.int64)).reshape(1).clone()
+    _DRAGON_ATTN_PAIRS = None
+    torch.distributed.all_reduce(pairs, group=mpu.get_data_parallel_group())
+    return int(pairs.item())
+
+
+def _dragon_reset_attention_pairs():
+    global _DRAGON_ATTN_PAIRS
+    _DRAGON_ATTN_PAIRS = None
+
+
 _FLOPS_CACHE = {}
 def num_floating_point_operations(args, batch_size):
+    attn_pairs = getattr(args, "_dragon_attn_pairs", None) if args.is_dragon_model else None
     cache_key = (id(args), batch_size)
-    if cache_key in _FLOPS_CACHE:
+    if attn_pairs is None and cache_key in _FLOPS_CACHE:
         return _FLOPS_CACHE[cache_key]
     def calculate_layer_counts():
         """Calculate the number of attention, Mamba, and MLP layers."""
@@ -581,6 +618,14 @@ def num_floating_point_operations(args, batch_size):
         expansion_factor = 3 * 2 * 2
 
         mixer_attn_flops = 3 * dragon_attention_layer_flops(batch_size, args.seq_length, args.hidden_size, args.num_attention_heads, args.num_signal_heads, args.kv_channels, args.tpa_rank)
+        # core attention (QK^T and PV): the formula's 2 b H d s^2 (a causal s x s per sequence), or
+        # 4 H d per query-key pair of the iteration's documents when forward_step counted them
+        core_attn_formula = 3 * 2 * batch_size * args.num_attention_heads * args.kv_channels * args.seq_length ** 2
+        core_attn = core_attn_formula
+        if attn_pairs is not None:
+            core_attn = 3 * 4 * args.num_attention_heads * args.kv_channels * attn_pairs
+            mixer_attn_flops += core_attn - core_attn_formula
+        args._dragon_core_attn_flops = core_attn * args.layers_mixer_config.count("V")
         mixer_gdn_flops = 3 * gdn_layer_flops(batch_size, args.seq_length, args.hidden_size, args.linear_key_head_dim, args.linear_value_head_dim, args.linear_num_key_heads, args.linear_conv_kernel_dim)
         mixer_mamba3_flops = 3 * mamba3_mimo_layer_flops(batch_size, args.seq_length, args.hidden_size, args.mamba_state_dim, args.mamba_head_dim, args.mamba_num_groups, args.mamba_num_heads, args.mamba_mimo_dim, args.mamba_mimo_proj_block_order)
         num_attn_layers = args.layers_mixer_config.count("V")
@@ -656,7 +701,8 @@ def num_floating_point_operations(args, batch_size):
     else:
         # Compute standard Transformer model FLOPs.
         flops = transformer_flops()
-    _FLOPS_CACHE[cache_key] = flops
+    if attn_pairs is None:
+        _FLOPS_CACHE[cache_key] = flops
     return flops
 
 def get_start_time_from_progress_log():
@@ -2008,9 +2054,17 @@ def training_log(
         elapsed_time = timers('interval-time').elapsed(barrier=True)
         elapsed_time_per_iteration = elapsed_time / total_iterations
 
-        throughput = num_floating_point_operations(args, batch_size) / (
-            elapsed_time_per_iteration * 10**12 * args.world_size
-        )
+        dragon_flops_iter = dragon_attn_share = None
+        if args.is_dragon_model and getattr(args, "_dragon_flops_since_log", 0.0) > 0:
+            # the FLOPs actually counted over the interval (exact attention FLOPs with packed sequences)
+            dragon_flops_iter = args._dragon_flops_since_log / total_iterations
+            dragon_attn_share = args._dragon_attn_flops_since_log / args._dragon_flops_since_log
+            args._dragon_flops_since_log = args._dragon_attn_flops_since_log = 0.0
+            throughput = dragon_flops_iter / (elapsed_time_per_iteration * 10**12 * args.world_size)
+        else:
+            throughput = num_floating_point_operations(args, batch_size) / (
+                elapsed_time_per_iteration * 10**12 * args.world_size
+            )
 
         token_throughput = batch_size * args.seq_length / elapsed_time_per_iteration
 
@@ -2032,6 +2086,16 @@ def training_log(
             elapsed_time_per_iteration * 1000.0
         )
         if args.log_throughput:
+            if dragon_flops_iter is not None:
+                log_string += (f' model TFLOPs per iteration: {dragon_flops_iter / 1e12:.1f}'
+                               f' (core attention {100 * dragon_attn_share:.1f}%'
+                               f'{", exact" if getattr(args, "_dragon_attn_pairs", None) is not None else ", formula"}) |')
+                if writer:
+                    writer.add_scalar('model-tflops-per-iteration', dragon_flops_iter / 1e12, iteration)
+                    writer.add_scalar('core-attention-flops-share', dragon_attn_share, iteration)
+                if wandb_writer:
+                    wandb_writer.log({'model-tflops-per-iteration': dragon_flops_iter / 1e12,
+                                      'core-attention-flops-share': dragon_attn_share}, iteration)
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             log_string += f' token throughput (Tokens/s): {token_throughput:.1f} |'
             if args.log_timers_to_tensorboard:
@@ -2811,9 +2875,15 @@ def train(
         else:
             assert num_skipped_samples_in_batch == 0
         args.skipped_train_samples += num_skipped_samples_in_batch
+        if args.is_dragon_model:
+            args._dragon_attn_pairs = _dragon_take_attention_pairs()
         num_floating_point_operations_in_batch = num_floating_point_operations(args, batch_size)
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
+        if args.is_dragon_model:
+            # the model FLOPs of the iterations since the last log line (training_log's throughput)
+            args._dragon_flops_since_log = getattr(args, "_dragon_flops_since_log", 0.0) + num_floating_point_operations_in_batch
+            args._dragon_attn_flops_since_log = getattr(args, "_dragon_attn_flops_since_log", 0.0) + args._dragon_core_attn_flops
 
         # Logging.
         if not optimizer.is_stub_optimizer:

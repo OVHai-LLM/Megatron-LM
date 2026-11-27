@@ -20,6 +20,7 @@ from megatron.core.utils import get_attr_wrapped_model, StragglerDetector
 from megatron.core.tokenizers.text.utils.build_tokenizer import build_tokenizer
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank, get_mtp_ranks
 from megatron.training import get_args, get_timers, get_tokenizer, pretrain, print_rank_0
+from megatron.training.training import dragon_count_attention_pairs
 from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.utils import (
     get_batch_on_this_cp_rank,
@@ -321,6 +322,8 @@ def forward_step(data_iterator, model: DragonModel, return_schedule_plan: bool =
         assert model.config.intra_doc_masking
         cu_seqlens = cu_seqlens.squeeze(0).to(torch.int32)
         max_seqlen = max_seqlen.item()
+        if model.training:
+            dragon_count_attention_pairs(cu_seqlens)   # exact attention FLOPs (training.py)
         packed_seq_params = PackedSeqParams(qkv_format='thd', position_ids=position_ids.squeeze(0), cu_seqlens_q=cu_seqlens, cu_seqlens_kv=cu_seqlens, max_seqlen_q=max_seqlen, max_seqlen_kv=max_seqlen)
 
     with stimer:
