@@ -438,6 +438,13 @@ class TELinear(te.pytorch.Linear):
                     # Reduce the gradient further on the TP group since the weight is
                     # duplicated across TP ranks
                     setattr(param, "sequence_parallel", self.config.sequence_parallel)
+                    # TE marks every Linear weight tensor_model_parallel=True, whatever its
+                    # parallel_mode. A duplicated weight is the same full tensor on every TP rank:
+                    # unmark it, or param_is_not_tensor_parallel_duplicate() lets each TP rank count
+                    # it in the parameter / gradient norms (TP times its share), and gradient
+                    # clipping then scales every step down with TP > 1.
+                    setattr(param, "tensor_model_parallel", False)
+                    setattr(param, "partition_dim", -1)
 
     def forward(self, x):
         """Forward."""
