@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import NoReturn, Optional, Tuple, Union
 import math
 
+import os
 import torch
 from torch import Tensor
 
@@ -105,6 +106,31 @@ try:
     HAVE_FUSED_QKV_ROPE = True
 except ImportError:
     HAVE_FUSED_QKV_ROPE = False
+
+
+class _ScaleQueryBF16(torch.autograd.Function):
+    """bf16 query x fp32 scale (scalable softmax: softmax_scaler * log(pos)), returned in bf16 in one pass.
+
+    Same values as the eager `(scale * query).bfloat16()` (the product is computed in fp32 and rounded once),
+    without the [T, B, H, D] fp32 intermediate (6 GiB at 256k, written then re-read by the cast)."""
+
+    @staticmethod
+    def forward(ctx, q, scale):
+        out = torch.empty_like(q)
+        torch.mul(q, scale, out=out)                 # fp32 math, bf16 store
+        ctx.save_for_backward(q, scale)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        q, scale = ctx.saved_tensors
+        dq = torch.empty_like(q)
+        torch.mul(g, scale, out=dq)
+        ds = None
+        if ctx.needs_input_grad[1]:
+            ds = (g.float() * q.float()).sum(dim=tuple(i for i in range(q.dim()) if scale.shape[i] == 1),
+                                             keepdim=True)
+        return dq, ds
 
 
 class _PaddedSuperHeadLinear(torch.autograd.Function):
@@ -995,7 +1021,10 @@ class DiffAttentionV2(MegatronModule, ABC):
             mp = self.config.scalable_softmax_max_pos  # > 0: clamp there; 0: at the left window; < 0: never
             clamp = mp if mp > 0 else (0 if mp < 0 else wsize)
             log_pos = pos.log() if clamp <= 0 else torch.clamp_max(pos, clamp).log()
-            query = (self.softmax_scaler * log_pos) * query
+            if os.environ.get("DRAGON_FUSED_QSCALE", "1") == "1" and query.dtype == torch.bfloat16:
+                query = _ScaleQueryBF16.apply(query, self.softmax_scaler * log_pos)
+            else:
+                query = (self.softmax_scaler * log_pos) * query
 
         # ==================================
         # core attention computation
