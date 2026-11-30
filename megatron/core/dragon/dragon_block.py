@@ -445,13 +445,17 @@ class DragonBlock(GraphableMegatronModule, MegatronModule):
         attention_bias: Tensor,
         packed_seq_params: PackedSeqParams,
         use_inner_quantization_context: bool,
+        window_size: Optional[Tuple[int, int]] = None,
+        input_ids: Optional[Tensor] = None,
     ):
-        """Forward method with activation checkpointing."""
+        """Forward method with activation checkpointing (--recompute-granularity full).
+
+        Each layer is called exactly as in forward()'s non-recompute path (including window_size, which
+        forward() passes here). input_ids is accepted for the caller's signature and unused, as in that path.
+        """
 
         def custom(start: int, end: int):
-            def custom_forward(
-                hidden_states, attention_mask, rotary_pos_emb
-            ):
+            def custom_forward(hidden_states, attention_mask, rotary_pos_emb):
                 for index in range(start, end):
                     layer = self._get_layer(index)
 
@@ -477,6 +481,7 @@ class DragonBlock(GraphableMegatronModule, MegatronModule):
                             attention_mask=attention_mask,
                             rotary_pos_emb=rotary_pos_emb,
                             attention_bias=attention_bias,
+                            window_size=window_size,
                             inference_context=None,
                             packed_seq_params=packed_seq_params,
                         )
@@ -512,10 +517,8 @@ class DragonBlock(GraphableMegatronModule, MegatronModule):
             # A method to further reduce memory usage reducing checkpoints.
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + self.config.recompute_num_layers)
-                )
-
+                end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
+                hidden_states = checkpoint_handler(custom(layer_idx, end))
                 layer_idx += self.config.recompute_num_layers
 
         elif self.config.recompute_method == 'block':
@@ -534,10 +537,10 @@ class DragonBlock(GraphableMegatronModule, MegatronModule):
                     layer_idx >= recompute_skip_num_layers
                     and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                 ):
-                    hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
+                    hidden_states = checkpoint_handler(custom(layer_idx, layer_idx + 1))
                 else:
-                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
-                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                    hidden_states = custom(layer_idx, layer_idx + 1)(
+                        hidden_states, attention_mask, rotary_pos_emb
                     )
         else:
             raise ValueError("Invalid activation recompute method.")
