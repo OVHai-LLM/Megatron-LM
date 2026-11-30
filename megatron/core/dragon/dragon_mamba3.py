@@ -44,7 +44,8 @@ from megatron.core.utils import deprecate_inference_params, log_single_rank, mak
 HAVE_FAST_MAMBA_SSM = False
 try:
     from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo import mamba3_mimo
-    from mamba_ssm.ops.tilelang.mamba3 import mamba3_mimo as _m3_mod
+    import importlib as _importlib
+    _m3_mod = _importlib.import_module("mamba_ssm.ops.tilelang.mamba3.mamba3_mimo")
     # mamba_ssm accepts angles [B, L, 1, S] shared by the heads (one-pass head-summed angle gradient)
     _ANGLES_HEAD_BROADCAST = getattr(_m3_mod, "ANGLES_HEAD_BROADCAST", False)
     HAVE_FAST_MAMBA_SSM = True
