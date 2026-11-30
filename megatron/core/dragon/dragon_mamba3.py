@@ -44,6 +44,9 @@ from megatron.core.utils import deprecate_inference_params, log_single_rank, mak
 HAVE_FAST_MAMBA_SSM = False
 try:
     from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo import mamba3_mimo
+    from mamba_ssm.ops.tilelang.mamba3 import mamba3_mimo as _m3_mod
+    # mamba_ssm accepts angles [B, L, 1, S] shared by the heads (one-pass head-summed angle gradient)
+    _ANGLES_HEAD_BROADCAST = getattr(_m3_mod, "ANGLES_HEAD_BROADCAST", False)
     HAVE_FAST_MAMBA_SSM = True
 except ImportError as exc:
     HAVE_FAST_MAMBA_SSM = False
@@ -597,7 +600,9 @@ class FastMamba3(MegatronModule):
         angle = angle.transpose(0, 1).to(torch.float32) # (B, L, S)
         # broadcast over the heads as a view: mamba_ssm's sm100 kernels read it in place (older mamba_ssm, or
         # the TileLang path, materialize it with .contiguous() as before)
-        angle = angle.contiguous().unsqueeze(-2).expand(-1, -1, self.nheads_local_tp, -1) # (B, L, H, S)
+        angle = angle.contiguous().unsqueeze(-2) # (B, L, 1, S)
+        if not _ANGLES_HEAD_BROADCAST:  # older mamba_ssm: a stride-0 view over the heads
+            angle = angle.expand(-1, -1, self.nheads_local_tp, -1) # (B, L, H, S)
 
 
         # cu_seqlens: reset the SSM state at artificial_seq_len window boundaries
