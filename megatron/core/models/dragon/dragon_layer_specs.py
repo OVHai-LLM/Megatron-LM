@@ -87,13 +87,17 @@ def get_dragon_block_spec(
     pp_rank: Optional[int] = None,
 ):
     backend = TESpecProvider()
+    if config.dragon_core_attention == "fa4":
+        from megatron.core.dragon.dragon_fa4_attention import FA4DotProductAttention as core_attention
+    else:
+        core_attention = TEDotProductAttention
     attention = ModuleSpec(
         module=SelfDiffAttention,
         params={"attn_mask_type": AttnMaskType.causal if not config.intra_doc_masking else AttnMaskType.padding_causal},
         submodules=SelfDiffAttentionSubmodules(
             linear_in=TELayerNormColumnParallelLinear if not config.use_geodesic_norm else TEColumnParallelLinear,
             linear_BkBv=TELinear,
-            core_attention=TEDotProductAttention,
+            core_attention=core_attention,
             q_layernorm=TENorm,
             k_layernorm=TENorm,
         )
@@ -104,7 +108,7 @@ def get_dragon_block_spec(
         submodules=SelfDiffAttentionV2Submodules(
             linear_in=TELayerNormColumnParallelLinear if not config.use_geodesic_norm else TEColumnParallelLinear,
             linear_BkBv=TELinear,
-            core_attention=TEDotProductAttention,
+            core_attention=core_attention,
             q_layernorm=TENorm,
             k_layernorm=TENorm,
         )
