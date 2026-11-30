@@ -113,6 +113,11 @@ class SFTTokenizer(MegatronLegacyTokenizer):
         return self._tokenizer.eos_token_id
 
     @property
+    def eos(self):
+        """End of sentence token ID (MegatronDataset's pad-collision check reads .eos; the base class raises)."""
+        return self._tokenizer.eos_token_id
+
+    @property
     def vocab(self):
         """Vocab."""
         return NotImplementedError("not used")
