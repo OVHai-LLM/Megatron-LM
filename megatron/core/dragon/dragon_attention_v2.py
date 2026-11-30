@@ -1366,6 +1366,11 @@ class SelfDiffAttentionV2(DiffAttentionV2):
 
         if self._pad_linear_in():
             pp = -(-self.super_head_dim // 16) * 16
+            # The weight is read directly, not through linear_in(...): run the module's forward pre-hooks ourselves,
+            # or DDP's --overlap-param-gather never waits for this weight's all-gather (stale / partly updated weight
+            # from the second step on), as in the QuACK head (JG, 4a4dc186f).
+            for _hook in self.linear_in._forward_pre_hooks.values():
+                _hook(self.linear_in, (hidden_states,))
             mixed_in = _PaddedSuperHeadLinear.apply(
                 hidden_states, self.linear_in.weight, self.num_super_heads_per_partition, self.super_head_dim, pp,
                 self.linear_in.alpha_fwd, self.linear_in.alpha_bwd, self.config.gradient_accumulation_fusion)
