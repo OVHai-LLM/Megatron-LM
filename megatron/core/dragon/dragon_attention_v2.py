@@ -133,6 +133,17 @@ class _ScaleQueryBF16(torch.autograd.Function):
         return dq, ds
 
 
+def _te_gemm(A, B, **kw):
+    """TE general_gemm across versions: the TE 2.10 fork takes the cuBLAS workspace as 3rd positional argument
+    (module.base.get_workspace), TE >= 2.20 allocates it internally (no workspace argument)."""
+    from transformer_engine.pytorch.cpp_extensions import general_gemm
+    try:
+        from transformer_engine.pytorch.module.base import get_workspace
+    except ImportError:
+        return general_gemm(A, B, **kw)
+    return general_gemm(A, B, get_workspace(), **kw)
+
+
 class _PaddedSuperHeadLinear(torch.autograd.Function):
     """linear_in (TE fork Linear: y = alpha_fwd x W^T, dx = alpha_bwd dy W, dW = alpha_bwd dy^T x into the
     fp32 main_grad) with each super head's rows padded from p to pp, a multiple of 16.
@@ -145,30 +156,26 @@ class _PaddedSuperHeadLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, H, p, pp, alpha_fwd, alpha_bwd, fuse_wgrad):
-        from transformer_engine.pytorch.cpp_extensions import general_gemm
-        from transformer_engine.pytorch.module.base import get_workspace
         D = weight.shape[1]
         wp = weight.new_zeros(H, pp, D)
         wp[:, :p].copy_(weight.view(H, p, D))
         wp = wp.view(H * pp, D)
         x2 = x.reshape(-1, D)
-        y = general_gemm(wp, x2, get_workspace(), out_dtype=x.dtype, alpha=alpha_fwd, layout="TN")[0]
+        y = _te_gemm(wp, x2, out_dtype=x.dtype, alpha=alpha_fwd, layout="TN")[0]
         ctx.save_for_backward(x2, wp, weight)
         ctx.shape, ctx.H, ctx.p, ctx.pp, ctx.alpha_bwd, ctx.fuse = x.shape, H, p, pp, alpha_bwd, fuse_wgrad
         return y.view(*x.shape[:-1], H, pp)[..., :p]
 
     @staticmethod
     def backward(ctx, gy):
-        from transformer_engine.pytorch.cpp_extensions import general_gemm
-        from transformer_engine.pytorch.module.base import get_workspace
         x2, wp, weight = ctx.saved_tensors
         H, p, pp, D = ctx.H, ctx.p, ctx.pp, wp.shape[1]
         N = x2.shape[0]
         gyp = gy.new_zeros(N, H, pp)
         gyp[:, :, :p].copy_(gy.reshape(N, H, p))
         gyp = gyp.view(N, H * pp)
-        dx = general_gemm(wp, gyp, get_workspace(), out_dtype=gy.dtype, alpha=ctx.alpha_bwd, layout="NN", grad=True)[0]
-        dwp = general_gemm(x2, gyp, get_workspace(), out_dtype=torch.float32, alpha=ctx.alpha_bwd, layout="NT",
+        dx = _te_gemm(wp, gyp, out_dtype=gy.dtype, alpha=ctx.alpha_bwd, layout="NN", grad=True)[0]
+        dwp = _te_gemm(x2, gyp, out_dtype=torch.float32, alpha=ctx.alpha_bwd, layout="NT",
                            grad=True)[0]
         dw = dwp.view(H, pp, D)[:, :p].reshape(H * p, D)
         if ctx.fuse and hasattr(weight, "main_grad"):
