@@ -33,6 +33,7 @@ from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_rank_func,
 )
 from megatron.training import get_args, get_timers, pretrain, print_rank_0
+from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.training.argument_utils import (
     pretrain_cfg_container_from_args,
     resolve_tokenizer_vocab_size,
@@ -405,6 +406,8 @@ def forward_step(data_iterator, model: DragonModel, return_schedule_plan: bool =
     if cu_seqlens is not None:
         assert model.config.intra_doc_masking
         cu_seqlens = cu_seqlens.reshape(-1).to(torch.int32)
+        if model.training:
+            update_seqlen_stats_from_cu_seqlens(cu_seqlens)  # exact attention FLOPs with packed documents
         max_seqlen = int(max_seqlen.max().item())
         packed_seq_params = PackedSeqParams(
             qkv_format='thd',

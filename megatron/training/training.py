@@ -949,10 +949,15 @@ def _dragon_mamba3_mimo_layer_flops(batch_size, seq_len, hidden_size, state_dim=
     )
 
 
-def dragon_num_floating_point_operations(args, batch_size):
-    """FLOPs of one global batch of a Dragon model (dense BSHD estimate at args.seq_length)."""
+def dragon_num_floating_point_operations(args, batch_size, seqlen_squared_sum=None):
+    """FLOPs of one global batch of a Dragon model (dense BSHD estimate at args.seq_length).
+
+    seqlen_squared_sum: sum over the batch's documents of L_i^2 (packed sequences with intra-document
+    masking, from update_seqlen_stats_from_cu_seqlens). The core attention then counts each document's
+    own causal block instead of one seq_length^2 block per pack (the formula overstates it ~3x at 4k
+    tokens and ~90x at 128k on SFT packs of short conversations)."""
     cache_key = (id(args), batch_size)
-    if cache_key in _DRAGON_FLOPS_CACHE:
+    if seqlen_squared_sum is None and cache_key in _DRAGON_FLOPS_CACHE:
         return _DRAGON_FLOPS_CACHE[cache_key]
     if args.num_experts is None:
         num_dense_layers = args.num_layers
@@ -991,6 +996,10 @@ def dragon_num_floating_point_operations(args, batch_size):
         mixer_attn_flops = 3 * _dragon_attention_layer_flops(
             batch_size, seq_length, args.hidden_size, args.num_attention_heads,
             args.num_signal_heads, args.kv_channels, args.tpa_rank)
+        if seqlen_squared_sum is not None:
+            # core attention (QK^T and PV, fwd + 2x bwd): the documents' L_i^2 instead of b * s^2
+            mixer_attn_flops += 3 * 2 * args.num_attention_heads * args.kv_channels * (
+                seqlen_squared_sum - batch_size * seq_length * seq_length)
     if num_gdn_layers:
         mixer_gdn_flops = 3 * _dragon_gdn_layer_flops(
             batch_size, seq_length, args.hidden_size, args.linear_key_head_dim,
@@ -1014,7 +1023,8 @@ def dragon_num_floating_point_operations(args, batch_size):
         + 3 * 2 * batch_size * seq_length * mtp_num_layers * (3 * args.hidden_size + 2 * args.hidden_size * args.hidden_size)
         + batch_size * seq_length * 3 * 2 * args.hidden_size * args.padded_vocab_size * (mtp_num_layers + 1)
     )
-    _DRAGON_FLOPS_CACHE[cache_key] = flops
+    if seqlen_squared_sum is None:
+        _DRAGON_FLOPS_CACHE[cache_key] = flops
     return flops
 
 
@@ -1049,7 +1059,7 @@ def num_floating_point_operations(
             padding shows up in the reported FLOPs.
     """
     if getattr(args, 'is_dragon_model', False):
-        return int(dragon_num_floating_point_operations(args, batch_size))
+        return int(dragon_num_floating_point_operations(args, batch_size, seqlen_squared_sum_in_batch))
 
     # Multimodal --seq-length describes the encoder, while the language model
     # runs at --decoder-seq-length. Plain language models leave the latter unset.
