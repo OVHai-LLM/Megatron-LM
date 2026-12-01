@@ -832,51 +832,6 @@ class DiffAttentionV2(MegatronModule, ABC):
         nvtx_range_pop(suffix="qkv")
 
         # =====================
-        # complete slw
-        # =====================
-        # The merge below rewrites packed_seq_params in place and is idempotent: apply it once per
-        # microbatch (torch.unique is a host sync; it ran twice in every attention layer).
-        slw_key = (query.size(0), window_size[0] if window_size is not None else 0, self.config.artificial_seq_len)
-        if self.config.artificial_seq_len > 0 and getattr(packed_seq_params, "_dragon_slw_key", None) != slw_key:
-            assert packed_seq_params is not None, "Packed sequence parameters must be provided for complete SLW."
-            assert window_size is not None, "Window size must be provided for complete SLW."
-            
-            nvtx_range_push(suffix="artificial_seq_len")
-            L, b = query.size(0), query.size(1)
-            
-            wsize = window_size[0] if window_size is not None else 0
-            window_boundaries = torch.arange(0, L + wsize, self.config.artificial_seq_len, device=query.device, dtype=torch.int32)
-            window_boundaries = torch.unique(torch.clamp(window_boundaries, max=L))
-            # case where intra doc masking is off, but we don't want to plan this for now
-            #if cu_seqlens is None or max_seqlen is None:
-            #    max_seqlen = wsize
-            #    cu_seqlens = window_boundaries 
-            #    boundaries_1d = window_boundaries
-            #else: 
-            combined = torch.cat([window_boundaries, packed_seq_params.cu_seqlens_q])
-            # torch.unique automatically removes duplicates and sorts them in ascending order
-            packed_seq_params.cu_seqlens_q = torch.unique(combined, sorted=True)
-            packed_seq_params.cu_seqlens_kv = packed_seq_params.cu_seqlens_q
-            packed_seq_params.max_seqlen_q = min(packed_seq_params.max_seqlen_q, self.config.artificial_seq_len)
-            packed_seq_params.max_seqlen_kv = packed_seq_params.max_seqlen_q
-            boundaries_1d = packed_seq_params.cu_seqlens_q
-
-            # 3. Update position_ids based on the new boundaries
-            seq_range = torch.arange(L, device=query.device)
-            
-            # Find which chunk index each token belongs to
-            chunk_indices = torch.searchsorted(boundaries_1d, seq_range, right=True) - 1
-            chunk_starts = boundaries_1d[chunk_indices]
-            
-            # Calculate position IDs and expand to batch size
-            # position_ids usually still needs to be (b, L) for embedding layers
-            packed_seq_params.position_ids = (seq_range - chunk_starts).unsqueeze(0).expand(b, -1)
-            packed_seq_params._dragon_slw_key = slw_key
-
-
-            nvtx_range_pop(suffix="artificial_seq_len")
-
-        # =====================
         # kv shift
         # =====================
         if self.config.token_shift:

@@ -224,15 +224,12 @@ class DragonConfig(TransformerConfig):
     """If not None, then will use sliding window attention. The size of the window is specified by
     the numbers inside the tuple; -1 is special value meaning "infinite window size"."""
 
-    artificial_seq_len: int = 0
-
     quack_chunked_lce: bool = False
     """Compute the LM loss with QuACK's chunked linear cross entropy (no [S, V/TP] logits; see
     megatron/core/dragon/quack_head_loss.py). Training/eval loss only; logits paths are unchanged."""
 
     quack_lce_chunk_size: int = 4096
     """Tokens per logits chunk for --quack-chunked-lce ([chunk, V] bf16 lives at a time)."""
-    """Artificial sequence length to use for all mixer layers."""
 
     window_attn_skip_freq: Optional[Union[int, List[int]]] = None
     """Frequency of full attention layers among sliding window attention layers. Accepts either:

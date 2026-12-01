@@ -47,11 +47,11 @@ This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core
 
 Cost: about zero on step time and +~3 GB peak memory at 32k; loss within noise of the fp32 state over 250 iterations.
 
-**Positions and long context.** Keep the attention unwindowed and the scalable-softmax clamp equal to what
+**Positions and long context.** Positions restart at each document (`cu_seqlens`, intra-document masking); there is
+no artificial window any more (`--artificial-seq-len` was removed). Keep the scalable-softmax clamp equal to what
 inference uses:
 
 ```bash
---artificial-seq-len 0
 --scalable-softmax-max-pos -1         # log(pos) grows without clamp (vLLM: hf_overrides sliding_window_size=0)
                                       # or N > 0: clamp at N (vLLM: sliding_window_size=N); 0 = clamp at the attention window
 ```
@@ -88,7 +88,7 @@ torchrun --numa-binding=node --nnodes 1 --nproc_per_node 4 pretrain_dragon.py \
   --recompute-granularity full --recompute-method block --recompute-num-layers 8 \
   --dragon-core-attention fa4 --quack-chunked-lce \
   --mamba3-state-q16 --mamba3-state-q16-chunk 256 \
-  --artificial-seq-len 0 --scalable-softmax-max-pos -1 \
+  --scalable-softmax-max-pos -1 \
   --bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather \
   --seq-length 65536 --max-position-embeddings 65536 --micro-batch-size 1 --global-batch-size 16 \
   $DATA_ARGS $OPTIMIZER_ARGS $CHECKPOINT_ARGS

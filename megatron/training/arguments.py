@@ -2023,10 +2023,6 @@ def validate_args(args, defaults={}):
         assert args.moe_latent_size > 0, "MoE latent projection dimension has to be greater than zero."
         assert args.num_experts is not None, "MoE latent projections are applicable only for MoE models."
 
-    if args.artificial_seq_len:
-        assert args.training_sequence_length % args.artificial_seq_len == 0, "For artificial sequence length, sequence length must be divisible by the artificial sequence length."
-        assert args.micro_batch_size == 1, "artificial_seq_len only supports micro batch size of 1."
-
     # Print arguments.
     _print_args("arguments", args)
 
@@ -2637,7 +2633,6 @@ def _add_dragon_args(parser):
     group.add_argument('--slw-start', type=int, default=0)
     group.add_argument('--slw-end', type=int, default=0)
     group.add_argument('--slw-increment', type=int, default=0)
-    group.add_argument('--artificial-seq-len', type=int, default=0)
     group.add_argument('--quack-chunked-lce', action='store_true',
                        help='LM loss via QuACK chunked linear cross entropy: the head runs sequence-parallel '
                        'against the TP-gathered output weight and never materializes the logits.')

@@ -33,8 +33,7 @@ from megatron.core.transformer.utils import (
 from megatron.core.utils import deprecate_inference_params, log_single_rank, make_tp_sharded_tensor_for_checkpoint, nvtx_range_pop, nvtx_range_push
 
 # Public state-spaces/mamba Mamba-3 MIMO kernel, used WITH cu_seqlens so the SSM
-# state resets at artificial_seq_len window boundaries AND document boundaries
-# (packed-sequence isolation). It takes RAW angles (computes the angle cumsum
+# state resets at document boundaries (packed-sequence isolation). It takes RAW angles (computes the angle cumsum
 # internally), so we no longer call angle_dt externally.
 #
 # PERF: the public wrappers ship with T.dynamic("B/S/H/G/NS") which compiles a
@@ -617,31 +616,11 @@ class FastMamba3(MegatronModule):
             angle = angle.expand(-1, -1, self.nheads_local_tp, -1) # (B, L, H, S)
 
 
-        # cu_seqlens: reset the SSM state at artificial_seq_len window boundaries
-        # AND document boundaries (packed-sequence isolation). This replaces the
-        # old reshape-into-batch "complete SLW".
+        # cu_seqlens: reset the SSM state at document boundaries (packed-sequence isolation)
         b_size, L = x.shape[0], x.shape[1]
         cu_seqlens = None
         if packed_seq_params is not None and getattr(packed_seq_params, "cu_seqlens_q", None) is not None:
             cu_seqlens = packed_seq_params.cu_seqlens_q.to(torch.int32)
-        if self.config.artificial_seq_len > 0:
-            window_boundaries = torch.arange(
-                0, L + 1, self.config.artificial_seq_len,
-                device=x.device, dtype=torch.int32,
-            )
-            if cu_seqlens is None:
-                cu_seqlens = window_boundaries
-            else:
-                # torch.unique is a host sync: merge once per microbatch (every Mamba-3 layer of the
-                # microbatch gets the same boundaries: windows U documents; the attention layers' own
-                # merge of cu_seqlens_q is idempotent with it).
-                cache_key = (L, self.config.artificial_seq_len)
-                cached = getattr(packed_seq_params, "_dragon_m3_cu_seqlens", None)
-                if cached is not None and cached[0] == cache_key:
-                    cu_seqlens = cached[1]
-                else:
-                    cu_seqlens = torch.unique(torch.cat([window_boundaries, cu_seqlens]), sorted=True)
-                    packed_seq_params._dragon_m3_cu_seqlens = (cache_key, cu_seqlens)
         assert cu_seqlens is None or b_size == 1, (
             "Mamba-3 cu_seqlens path requires micro batch size 1 at the kernel "
             f"(got batch={b_size}); pack sequences instead of batching."
