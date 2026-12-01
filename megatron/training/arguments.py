@@ -1756,8 +1756,8 @@ def _add_dragon_args(parser):
     group.add_argument('--gate-attn', action='store_true')
     group.add_argument('--gate-gdn', action='store_true')
     group.add_argument('--softcap-attn', type=float, default=0.)
-    group.add_argument('--dragon-core-attention', choices=['te', 'fa4'], default='te',
-                       help='Kernel of the attention layers\' core attention: TE\'s DotProductAttention '
+    group.add_argument('--dragon-core-attention', choices=['te', 'fa4'], default='fa4',
+                       help='Kernel of the attention layers\' core attention (default fa4 on GB300): TE\'s DotProductAttention '
                             '(its backends: FA3, cuDNN...), or FlashAttention-4 directly (Blackwell: '
                             'TE disables its cuDNN and FA4 backends under --softcap-attn).')
     group.add_argument('--scalable-softmax', action='store_true')

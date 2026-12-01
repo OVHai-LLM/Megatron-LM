@@ -239,7 +239,7 @@ class DragonConfig(ModelParallelConfig):
 
     softcap_attn: float = 0.
 
-    dragon_core_attention: str = "te"
+    dragon_core_attention: str = "fa4"
     """Core attention kernel: "te" (TEDotProductAttention) or "fa4" (FA4DotProductAttention)."""
 
     scalable_softmax: bool = True
