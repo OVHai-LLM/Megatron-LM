@@ -114,7 +114,7 @@ class SFTTokenizer(MegatronLegacyTokenizer):
 
     @property
     def eos(self):
-        """End of sentence token ID (MegatronDataset's pad-collision check reads .eos; the base class raises)."""
+        """EOS token ID (MegatronDataset reads it; the base class raises NotImplementedError)."""
         return self._tokenizer.eos_token_id
 
     @property

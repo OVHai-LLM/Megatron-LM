@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import os
 import math
 from dataclasses import dataclass, replace
 from typing import List, Optional, Tuple, Union
@@ -58,6 +59,59 @@ except Exception:
     _logging.getLogger("tilelang").setLevel(_logging.ERROR)
 
 
+_M3_PATH_REPORTED = False
+
+
+def _check_mamba3_sm100_path(q, k, v, mimo_out, z, D, angles, chunk_size, rotary_dim_divisor, dtype, cu_seqlens):
+    """Report (once) whether mamba3_mimo will take the OVHai sm100 tcgen05 kernels or fall back to TileLang.
+
+    The decision is mamba_ssm's own (sm100.common.config_ok, same arguments as mamba3_mimo passes it). With
+    DRAGON_REQUIRE_FAST_KERNELS=1 a fallback raises instead of silently running ~several x slower."""
+    global _M3_PATH_REPORTED
+    require = os.environ.get("DRAGON_REQUIRE_FAST_KERNELS", "0") == "1"
+    if _M3_PATH_REPORTED and not require:
+        return
+    try:
+        from mamba_ssm.ops.cuda.mamba3.sm100 import common as _sm100
+        cu = None if cu_seqlens is None else cu_seqlens.to(torch.int32)
+        ok = bool(_sm100.config_ok(q, k, v, v.shape[2], mimo_out, z, D, angles, chunk_size, rotary_dim_divisor,
+                                   dtype, False, cu, False))
+        why = "" if ok else (
+            f"enabled={_sm100.enabled()} cu_seqlens={'set' if cu is not None else 'None'} q={tuple(q.shape)} "
+            f"v={tuple(v.shape)} angles={tuple(angles.shape)} rotary_dim_divisor={rotary_dim_divisor} "
+            f"dtypes q/k/v/z={q.dtype}/{k.dtype}/{v.dtype}/{z.dtype}")
+    except Exception as e:  # pragma: no cover
+        ok, why = False, f"mamba_ssm sm100 module unavailable: {e}"
+    if not _M3_PATH_REPORTED:
+        _M3_PATH_REPORTED = True
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(f"[dragon] Mamba-3 MIMO kernels: {'OVHai sm100 tcgen05' if ok else 'TileLang fallback (' + why + ')'}",
+                  flush=True)
+    if require and not ok:
+        raise RuntimeError(f"DRAGON_REQUIRE_FAST_KERNELS=1 but Mamba-3 would use the TileLang fallback: {why}")
+
+
+def _canon_shape_strides(shape):
+    strides, acc = [], 1
+    for s in reversed(shape):
+        strides.append(acc)
+        acc *= s
+    return tuple(reversed(strides))
+
+
+class _CanonView(torch.autograd.Function):
+    """as_strided to the canonical strides of an already contiguous tensor, with an identity backward
+    (autograd's AsStridedBackward would zero-fill and scatter the whole storage)."""
+
+    @staticmethod
+    def forward(ctx, t):
+        return t.as_strided(t.shape, _canon_shape_strides(t.shape))
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad
+
+
 def _canon_strides(t):
     """Force canonical C-contiguous strides.
 
@@ -67,12 +121,137 @@ def _canon_strides(t):
     batch size 1 (the cu_seqlens / B=1 case). as_strided fixes it without a copy.
     """
     t = t.contiguous()
-    shape = t.shape
-    strides, acc = [], 1
-    for s in reversed(shape):
-        strides.append(acc)
-        acc *= s
-    return t.as_strided(shape, tuple(reversed(strides)))
+    canon = _canon_shape_strides(t.shape)
+    if tuple(t.stride()) == canon:
+        return t
+    if not t.requires_grad:
+        return t.as_strided(t.shape, canon)
+    return _CanonView.apply(t)
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _split_zx_fwd_kernel(IN, Z, X, DT, A, TRAP, S, H, P: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr):
+        t = tl.program_id(0) * BT + tl.arange(0, BT)[:, None, None]
+        h = tl.program_id(1) * HB + tl.arange(0, HB)[None, :, None]
+        j = tl.arange(0, P)[None, None, :]
+        m = (t < S) & (h < H)
+        W = 2 * P + 3
+        src = IN + (t.to(tl.int64) * H + h) * W
+        dst = (t.to(tl.int64) * H + h) * P + j
+        tl.store(Z + dst, tl.load(src + j, mask=m), mask=m)
+        tl.store(X + dst, tl.load(src + P + j, mask=m), mask=m)
+        t2 = tl.reshape(t, (BT, 1))
+        h2 = tl.reshape(h, (1, HB))
+        m2 = (t2 < S) & (h2 < H)
+        src2 = IN + (t2.to(tl.int64) * H + h2) * W + 2 * P
+        tl.store(DT + h2.to(tl.int64) * S + t2, tl.load(src2, mask=m2), mask=m2)
+        tl.store(A + h2.to(tl.int64) * S + t2, tl.load(src2 + 1, mask=m2), mask=m2)
+        tl.store(TRAP + h2.to(tl.int64) * S + t2, tl.load(src2 + 2, mask=m2), mask=m2)
+
+    @triton.jit
+    def _split_zx_bwd_kernel(G, DZ, DX, DDT, DA, DTRAP, S, H, P: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr):
+        t = tl.program_id(0) * BT + tl.arange(0, BT)[:, None, None]
+        h = tl.program_id(1) * HB + tl.arange(0, HB)[None, :, None]
+        j = tl.arange(0, P)[None, None, :]
+        m = (t < S) & (h < H)
+        W = 2 * P + 3
+        dst = G + (t.to(tl.int64) * H + h) * W
+        src = (t.to(tl.int64) * H + h) * P + j
+        tl.store(dst + j, tl.load(DZ + src, mask=m), mask=m)
+        tl.store(dst + P + j, tl.load(DX + src, mask=m), mask=m)
+        t2 = tl.reshape(t, (BT, 1))
+        h2 = tl.reshape(h, (1, HB))
+        m2 = (t2 < S) & (h2 < H)
+        dst2 = G + (t2.to(tl.int64) * H + h2) * W + 2 * P
+        tl.store(dst2, tl.load(DDT + h2.to(tl.int64) * S + t2, mask=m2), mask=m2)
+        tl.store(dst2 + 1, tl.load(DA + h2.to(tl.int64) * S + t2, mask=m2), mask=m2)
+        tl.store(dst2 + 2, tl.load(DTRAP + h2.to(tl.int64) * S + t2, mask=m2), mask=m2)
+
+    _HAVE_TRITON_SPLIT = True
+except ImportError:  # pragma: no cover
+    _HAVE_TRITON_SPLIT = False
+
+_SPLIT_BT, _SPLIT_NW = 1, 2  # GB300, H=48, 64k tokens: fwd 0.31 ms, bwd 0.39 ms (4 x 16 heads: 0.32 / 0.48)
+
+
+class _SplitZXDtATrap(torch.autograd.Function):
+    """Splits the per-head in_proj output (L, B=1, H, 2P + 3) into contiguous z, x (1, L, H, P), dt, A
+    and trap, all (1, H, L), in one pass. Backward assembles the input gradient in one pass instead of five zero-filled
+    slice / select gradients summed by autograd (same values: those sums only add zeros)."""
+
+    @staticmethod
+    def forward(ctx, per_head, P):
+        ctx.P = P
+        ctx.shape = per_head.shape
+        L, B, H, W = per_head.shape
+        assert W == 2 * P + 3
+        dev, dt_ = per_head.device, per_head.dtype
+        z = torch.empty((B, L, H, P), dtype=dt_, device=dev)
+        x = torch.empty_like(z)
+        if _HAVE_TRITON_SPLIT and B == 1 and per_head.is_contiguous() and per_head.is_cuda and (P & (P - 1)) == 0:
+            dt = torch.empty((B, H, L), dtype=dt_, device=dev)
+            A = torch.empty_like(dt)
+            trap = torch.empty((B, H, L), dtype=dt_, device=dev)
+            HB = min(64, triton.next_power_of_2(H))
+            grid = (triton.cdiv(L, _SPLIT_BT), triton.cdiv(H, HB))
+            _split_zx_fwd_kernel[grid](per_head, z, x, dt, A, trap, L, H, P=P, BT=_SPLIT_BT, HB=HB,
+                                       num_warps=_SPLIT_NW)
+        else:
+            z.copy_(per_head[..., :P].transpose(0, 1))
+            x.copy_(per_head[..., P:2 * P].transpose(0, 1))
+            dt = per_head[..., 2 * P].permute(1, 2, 0).contiguous()
+            A = per_head[..., 2 * P + 1].permute(1, 2, 0).contiguous()
+            trap = per_head[..., 2 * P + 2].permute(1, 2, 0).contiguous()
+        return z, x, dt, A, trap
+
+    @staticmethod
+    def backward(ctx, dz, dx, ddt, dA, dtrap):
+        P = ctx.P
+        L, B, H, W = ctx.shape
+        ref = next(t for t in (dz, dx, ddt, dA, dtrap) if t is not None)
+        dev, dty = ref.device, ref.dtype
+        g = torch.empty((L, B, H, W), dtype=dty, device=dev)
+        if _HAVE_TRITON_SPLIT and B == 1 and dev.type == "cuda" and (P & (P - 1)) == 0:
+            fill = lambda t, shape: (torch.zeros(shape, dtype=dty, device=dev) if t is None  # noqa: E731
+                                     else t.to(dty).contiguous())
+            HB = min(64, triton.next_power_of_2(H))
+            grid = (triton.cdiv(L, _SPLIT_BT), triton.cdiv(H, HB))
+            _split_zx_bwd_kernel[grid](g, fill(dz, (B, L, H, P)), fill(dx, (B, L, H, P)), fill(ddt, (B, H, L)),
+                                       fill(dA, (B, H, L)), fill(dtrap, (B, H, L)), L, H, P=P, BT=_SPLIT_BT,
+                                       HB=HB, num_warps=_SPLIT_NW)
+            return g, None
+        for t, sl, perm in ((dz, slice(0, P), (1, 0, 2, 3)), (dx, slice(P, 2 * P), (1, 0, 2, 3)),
+                            (ddt, 2 * P, (2, 0, 1)), (dA, 2 * P + 1, (2, 0, 1)), (dtrap, 2 * P + 2, (2, 0, 1))):
+            dst = g[..., sl]
+            if t is None:
+                dst.zero_()
+            else:
+                dst.copy_(t.permute(*perm))
+        return g, None
+
+
+class _SplitLastDim(torch.autograd.Function):
+    """Contiguous pieces of the last dimension; the backward is one torch.cat (instead of a zero-filled
+    full-size gradient per piece, summed by autograd)."""
+
+    @staticmethod
+    def forward(ctx, x, sizes):
+        ctx.sizes = sizes
+        outs, off = [], 0
+        for n in sizes:
+            outs.append(x[..., off:off + n].contiguous())
+            off += n
+        return tuple(outs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        ref = next(g for g in grads if g is not None)
+        gs = [g if g is not None else ref.new_zeros(*ref.shape[:-1], n) for g, n in zip(grads, ctx.sizes)]
+        return torch.cat([g.to(ref.dtype) for g in gs], dim=-1), None
 
 
 class _CanonGradStrides(torch.autograd.Function):
@@ -378,29 +557,19 @@ class FastMamba3(MegatronModule):
         # (built below), NOT by folding windows into the batch dim. The kernel runs
         # at B=1 with the full sequence; the static-shape patch keeps it fast.
         per_head = zxdtAtrap.view(*zxdtAtrap.shape[:-1], self.nheads_local_tp, 2*self.headdim+3)
-        off = 0
-        z    = per_head[..., off : off + self.headdim];   off += self.headdim # (L, B, H, p)
-        x    = per_head[..., off : off + self.headdim];   off += self.headdim # (L, B, H, p)
-        dt   = per_head[..., off];                        off += 1           # (L, B, H)
-        A    = per_head[..., off];                        off += 1           # (L, B, H)
-        trap = per_head[..., off];                        off += 1           # (L, B, H)
-        z = rearrange(z, "l b H p -> b l H p")
-        x = rearrange(x, "l b H p -> b l H p")
-        dt   = rearrange(dt, "l b n -> b l n").to(torch.float32)
-        A    = rearrange(A, "l b n -> b l n")
-        trap = rearrange(trap, "l b n -> b n l")
+        # z, x: (B, L, H, p) contiguous; dt, A, trap: (B, H, L) (the layout of the kernel's ADT / DT / Trap)
+        z, x, dt, A, trap = _SplitZXDtATrap.apply(per_head, self.headdim)
+        dt = dt.to(torch.float32)
 
-        off = 0
-        B     = BCangle[..., off : off + self.ngroups*self.mimo_dim*self.d_state]; off += self.ngroups*self.mimo_dim*self.d_state
-        C     = BCangle[..., off : off + self.ngroups*self.mimo_dim*self.d_state]; off += self.ngroups*self.mimo_dim*self.d_state
-        angle = BCangle[..., off :]
+        nbc = self.ngroups*self.mimo_dim*self.d_state
+        B, C, angle = _SplitLastDim.apply(BCangle, (nbc, nbc, BCangle.shape[-1] - 2 * nbc))
         B = rearrange(B, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
         C = rearrange(C, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
         nvtx_range_pop(suffix="M3_input_proj")
 
-        _A = -F.softplus(A.to(torch.float32)) # (B, L, N)
+        _A = -F.softplus(A.to(torch.float32)) # (B, N, L)
         _A = torch.clamp(_A, max=-self.A_floor)
-        dt = F.softplus(dt + self.dt_bias) # (B, L, N)
+        dt = F.softplus(dt + self.dt_bias[:, None]) # (B, N, L)
         ADT = _A * dt
 
         nvtx_range_push(suffix="M3_mimo_BC_norm")
@@ -418,11 +587,13 @@ class FastMamba3(MegatronModule):
 
         # Public kernel applies the angle cumsum internally (varlen-aware), so we
         # pass RAW angles (no external angle_dt).
-        angle = angle.transpose(0, 1) # (B, L, S)
-        angle = angle.unsqueeze(-2).expand(-1, -1, self.nheads_local_tp, -1).contiguous() # (B, L, H, S)
+        # fp32 before the head broadcast: one materialized copy instead of two (bf16 expand, then fp32 cast);
+        # the backward sums the head gradients in fp32 before the bf16 cast
+        angle = angle.transpose(0, 1).to(torch.float32) # (B, L, S)
+        # broadcast over the heads as a view: mamba_ssm's sm100 kernels read it in place (older mamba_ssm, or
+        # the TileLang path, materialize it with .contiguous() as before)
+        angle = angle.contiguous().unsqueeze(-2).expand(-1, -1, self.nheads_local_tp, -1) # (B, L, H, S)
 
-        ADT = rearrange(ADT, "b l n -> b n l")
-        dt = rearrange(dt, "b l n -> b n l")
 
         # cu_seqlens: reset the SSM state at artificial_seq_len window boundaries
         # AND document boundaries (packed-sequence isolation). This replaces the
@@ -443,6 +614,8 @@ class FastMamba3(MegatronModule):
             f"(got batch={b_size}); pack sequences instead of batching."
         )
 
+        _check_mamba3_sm100_path(C, B, x, self.out_proj_mimo, z, self.D, angle, self.chunk_size,
+                                 self.rotary_dim_divisor, x.dtype, cu_seqlens)
         y = mamba3_mimo(
             Q=_canon_strides(C),
             K=_canon_strides(B),
@@ -455,7 +628,7 @@ class FastMamba3(MegatronModule):
             MIMO_V=self.in_proj_mimo_x.to(torch.float32),
             MIMO_Z=self.in_proj_mimo_z.to(torch.float32),
             MIMO_Out=self.out_proj_mimo.to(torch.float32),
-            Angles=_canon_strides(angle.to(torch.float32)),
+            Angles=angle,
             D=self.D.to(torch.float32).contiguous(),
             Z=_canon_strides(z),
             chunk_size=self.chunk_size,

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import NoReturn, Optional, Tuple, Union
 import math
 
+import os
 import torch
 from torch import Tensor
 
@@ -105,6 +106,83 @@ try:
     HAVE_FUSED_QKV_ROPE = True
 except ImportError:
     HAVE_FUSED_QKV_ROPE = False
+
+
+class _ScaleQueryBF16(torch.autograd.Function):
+    """bf16 query x fp32 scale (scalable softmax: softmax_scaler * log(pos)), returned in bf16 in one pass.
+
+    Same values as the eager `(scale * query).bfloat16()` (the product is computed in fp32 and rounded once),
+    without the [T, B, H, D] fp32 intermediate (6 GiB at 256k, written then re-read by the cast)."""
+
+    @staticmethod
+    def forward(ctx, q, scale):
+        out = torch.empty_like(q)
+        torch.mul(q, scale, out=out)                 # fp32 math, bf16 store
+        ctx.save_for_backward(q, scale)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        q, scale = ctx.saved_tensors
+        dq = torch.empty_like(q)
+        torch.mul(g, scale, out=dq)
+        ds = None
+        if ctx.needs_input_grad[1]:
+            ds = (g.float() * q.float()).sum(dim=tuple(i for i in range(q.dim()) if scale.shape[i] == 1),
+                                             keepdim=True)
+        return dq, ds
+
+
+class _PaddedSuperHeadLinear(torch.autograd.Function):
+    """linear_in (TE fork Linear: y = alpha_fwd x W^T, dx = alpha_bwd dy W, dW = alpha_bwd dy^T x into the
+    fp32 main_grad) with each super head's rows padded from p to pp, a multiple of 16.
+
+    Dragon's super head is 4 Dk + 2 r + 3 + 3 Dk = 907 rows (12 heads: 10884), so linear_in's output and
+    output-gradient rows are not 16-byte aligned and cuBLAS falls back to its Ampere (sm80, align2) kernels on
+    Blackwell for the forward, dgrad and wgrad GEMMs: 0.75 s of a 10.4 s step at 256k (7 layers). Padded to
+    912 the same GEMMs take the sm100 kernels. The weight stays [H p, D] (checkpoints unchanged); the padded
+    copy is rebuilt at each call (H pp D bf16, 33 MB). Returns the [..., H, p] view of the padded output."""
+
+    @staticmethod
+    def forward(ctx, x, weight, H, p, pp, alpha_fwd, alpha_bwd, fuse_wgrad):
+        from transformer_engine.pytorch.cpp_extensions import general_gemm
+        from transformer_engine.pytorch.module.base import get_workspace
+        D = weight.shape[1]
+        wp = weight.new_zeros(H, pp, D)
+        wp[:, :p].copy_(weight.view(H, p, D))
+        wp = wp.view(H * pp, D)
+        x2 = x.reshape(-1, D)
+        y = general_gemm(wp, x2, get_workspace(), out_dtype=x.dtype, alpha=alpha_fwd, layout="TN")[0]
+        ctx.save_for_backward(x2, wp, weight)
+        ctx.shape, ctx.H, ctx.p, ctx.pp, ctx.alpha_bwd, ctx.fuse = x.shape, H, p, pp, alpha_bwd, fuse_wgrad
+        return y.view(*x.shape[:-1], H, pp)[..., :p]
+
+    @staticmethod
+    def backward(ctx, gy):
+        from transformer_engine.pytorch.cpp_extensions import general_gemm
+        from transformer_engine.pytorch.module.base import get_workspace
+        x2, wp, weight = ctx.saved_tensors
+        H, p, pp, D = ctx.H, ctx.p, ctx.pp, wp.shape[1]
+        N = x2.shape[0]
+        gyp = gy.new_zeros(N, H, pp)
+        gyp[:, :, :p].copy_(gy.reshape(N, H, p))
+        gyp = gyp.view(N, H * pp)
+        dx = general_gemm(wp, gyp, get_workspace(), out_dtype=gy.dtype, alpha=ctx.alpha_bwd, layout="NN", grad=True)[0]
+        dwp = general_gemm(x2, gyp, get_workspace(), out_dtype=torch.float32, alpha=ctx.alpha_bwd, layout="NT",
+                           grad=True)[0]
+        dw = dwp.view(H, pp, D)[:, :p].reshape(H * p, D)
+        if ctx.fuse and hasattr(weight, "main_grad"):
+            weight.main_grad.add_(dw)
+            if hasattr(weight, "grad_added_to_main_grad"):
+                # TE / Megatron contract: a dummy wgrad, the real one is already in main_grad
+                weight.grad_added_to_main_grad = True
+                grad_w = torch.empty(weight.main_grad.shape, dtype=weight.dtype, device=weight.device,
+                                     requires_grad=False)
+            else:
+                grad_w = None
+        else:
+            grad_w = dw.to(weight.dtype)
+        return dx.view(ctx.shape), grad_w, None, None, None, None, None, None
 
 
 @dataclass
@@ -937,7 +1015,10 @@ class DiffAttentionV2(MegatronModule, ABC):
             pos_shape = (query.size(0),) + (1,) * (query.dim() - 1)
             pos = (position_ids.to(torch.float32).view(*pos_shape))
             log_pos = pos.log() if wsize <= 0 else torch.clamp_max(pos, wsize).log()
-            query = (self.softmax_scaler * log_pos) * query
+            if os.environ.get("DRAGON_FUSED_QSCALE", "1") == "1" and query.dtype == torch.bfloat16:
+                query = _ScaleQueryBF16.apply(query, self.softmax_scaler * log_pos)
+            else:
+                query = (self.softmax_scaler * log_pos) * query
 
         # ==================================
         # core attention computation
@@ -1283,13 +1364,25 @@ class SelfDiffAttentionV2(DiffAttentionV2):
         alpha_dim = 1 if self.config.token_shift else 0
         gate_dim = Dk if self.config.gate_attn else 0
 
-        out, _ = self.linear_in(hidden_states) # [L, B, super_head_dim * num_super_heads]
-        if self.config.use_geodesic_norm:
-            mixed_in = out
+        if self._pad_linear_in():
+            pp = -(-self.super_head_dim // 16) * 16
+            # The weight is read directly, not through linear_in(...): run the module's forward pre-hooks ourselves,
+            # or DDP's --overlap-param-gather never waits for this weight's all-gather (stale / partly updated weight
+            # from the second step on), as in the QuACK head (JG, 4a4dc186f).
+            for _hook in self.linear_in._forward_pre_hooks.values():
+                _hook(self.linear_in, (hidden_states,))
+            mixed_in = _PaddedSuperHeadLinear.apply(
+                hidden_states, self.linear_in.weight, self.num_super_heads_per_partition, self.super_head_dim, pp,
+                self.linear_in.alpha_fwd, self.linear_in.alpha_bwd, self.config.gradient_accumulation_fusion)
             normed_hidden_states = hidden_states
         else:
-            mixed_in, normed_hidden_states = out
-        mixed_in = rearrange(mixed_in, "l b (H p) -> l b H p", H=self.num_super_heads_per_partition)
+            out, _ = self.linear_in(hidden_states) # [L, B, super_head_dim * num_super_heads]
+            if self.config.use_geodesic_norm:
+                mixed_in = out
+                normed_hidden_states = hidden_states
+            else:
+                mixed_in, normed_hidden_states = out
+            mixed_in = rearrange(mixed_in, "l b (H p) -> l b H p", H=self.num_super_heads_per_partition)
         # split per super head: [L, B, H_super_local, super_head_dim]
         mixed_heads = mixed_in[..., 0:4*Dk]; accum = 4*Dk
         mixed_noise_heads = mixed_in[..., accum:accum + 1*(r + alpha_dim + r + alpha_dim + 1)]; accum += 1*(r + alpha_dim + r + alpha_dim + 1)
@@ -1328,6 +1421,30 @@ class SelfDiffAttentionV2(DiffAttentionV2):
             self.run_realtime_tests()
 
         return q, A_k, A_v, B_k, B_v, alpha_k, alpha_v, lambda_proj, gate, normed_hidden_states
+
+    def _pad_linear_in(self):
+        """linear_in through _PaddedSuperHeadLinear (DRAGON_PAD_LINEAR_IN=0: TE's own GEMMs): when its rows are
+        not a multiple of 8, and in the plain case that path implements (TE Linear, TP 1, no bias, no fp8)."""
+        if not hasattr(self, "_pad_in"):
+            import os
+            lin = self.linear_in
+            self._pad_in = bool(
+                os.environ.get("DRAGON_PAD_LINEAR_IN", "1") == "1"
+                and self.super_head_dim % 8 != 0
+                and self.config.use_geodesic_norm
+                and self.pg_collection.tp.size() == 1
+                and not self.config.sequence_parallel
+                and not (self.config.fp8 or self.config.fp4)
+                and not getattr(lin, "use_bias", False)
+                and hasattr(lin, "alpha_fwd")
+                and tuple(lin.weight.shape) == (self.num_super_heads_per_partition * self.super_head_dim,
+                                                self.config.hidden_size)
+            )
+            if self._pad_in and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0) \
+                    and self.layer_number == 5:
+                print(f"[dragon] attention linear_in padded per super head {self.super_head_dim} -> "
+                      f"{-(-self.super_head_dim // 16) * 16} (aligned GEMMs)", flush=True)
+        return self._pad_in
 
     def normalize_qk(self, q, k):
         if self.q_layernorm is not None:

@@ -81,27 +81,23 @@ except ImportError:
 
 from megatron.core.extensions.transformer_engine import TELinear, TELayerNormColumnParallelLinear, TEColumnParallelLinear, TERowParallelLinear,TEDotProductAttention, TEColumnParallelGroupedLinear, TERowParallelGroupedLinear
 
-# FA4 patch (env_olala_megatron/patches/apply_fa4.py): Dragon's core attention through FlashAttention 4.
-import os as _os
-if _os.environ.get("DRAGON_CORE_ATTN", "fa4").lower() == "te":
-    DRAGON_CORE_ATTENTION = TEDotProductAttention
-else:
-    from megatron.core.extensions.fa4_attention import FA4DotProductAttention
-    DRAGON_CORE_ATTENTION = FA4DotProductAttention
-
 def get_dragon_block_spec(
     config: DragonConfig,
     vp_stage: Optional[int] = None,
     pp_rank: Optional[int] = None,
 ):
     backend = TESpecProvider()
+    if config.dragon_core_attention == "fa4":
+        from megatron.core.dragon.dragon_fa4_attention import FA4DotProductAttention as core_attention
+    else:
+        core_attention = TEDotProductAttention
     attention = ModuleSpec(
         module=SelfDiffAttention,
         params={"attn_mask_type": AttnMaskType.causal if not config.intra_doc_masking else AttnMaskType.padding_causal},
         submodules=SelfDiffAttentionSubmodules(
             linear_in=TELayerNormColumnParallelLinear if not config.use_geodesic_norm else TEColumnParallelLinear,
             linear_BkBv=TELinear,
-            core_attention=DRAGON_CORE_ATTENTION,
+            core_attention=core_attention,
             q_layernorm=TENorm,
             k_layernorm=TENorm,
         )
@@ -112,7 +108,7 @@ def get_dragon_block_spec(
         submodules=SelfDiffAttentionV2Submodules(
             linear_in=TELayerNormColumnParallelLinear if not config.use_geodesic_norm else TEColumnParallelLinear,
             linear_BkBv=TELinear,
-            core_attention=DRAGON_CORE_ATTENTION,
+            core_attention=core_attention,
             q_layernorm=TENorm,
             k_layernorm=TENorm,
         )

@@ -1756,6 +1756,10 @@ def _add_dragon_args(parser):
     group.add_argument('--gate-attn', action='store_true')
     group.add_argument('--gate-gdn', action='store_true')
     group.add_argument('--softcap-attn', type=float, default=0.)
+    group.add_argument('--dragon-core-attention', choices=['te', 'fa4'], default='te',
+                       help='Kernel of the attention layers\' core attention: TE\'s DotProductAttention '
+                            '(its backends: FA3, cuDNN...), or FlashAttention-4 directly (Blackwell: '
+                            'TE disables its cuDNN and FA4 backends under --softcap-attn).')
     group.add_argument('--scalable-softmax', action='store_true')
     # (todo, p-state-passing, not implemented yet)
     group.add_argument('--intra-doc-masking', action='store_true')
@@ -1772,6 +1776,10 @@ def _add_dragon_args(parser):
     group.add_argument('--slw-end', type=int, default=0)
     group.add_argument('--slw-increment', type=int, default=0)
     group.add_argument('--artificial-seq-len', type=int, default=0)
+    group.add_argument('--quack-chunked-lce', action='store_true',
+                       help='LM loss via QuACK chunked linear cross entropy: the head runs sequence-parallel '
+                       'against the TP-gathered output weight and never materializes the logits.')
+    group.add_argument('--quack-lce-chunk-size', type=int, default=4096)
     group.add_argument('--moe-router-type', type=str, default="classic")
     group.add_argument("--no-mixer-gn", dest="mixer_gn", action="store_false")
     group.add_argument('--reset-training', action='store_true')
@@ -1786,6 +1794,11 @@ def _add_dragon_args(parser):
     # completedp
     group.add_argument('--use-completedp', action='store_true')
     group.add_argument('--completedp-alpha', type=float, default=0.5)
+    group.add_argument('--completedp-train-iters', type=int, default=None,
+                       help='Training horizon T used by CompleteDP for the LR / WD / eps multipliers '
+                       '(through train_iters_base / T). Defaults to --train-iters. Set it to the original '
+                       'run\'s value when continuing a checkpoint with a short phase (context extension, SFT): '
+                       'with T = a few thousand iterations the LR multipliers grow ~sqrt(T0 / T).')
     group.add_argument('--init-method-output-std', type=float, default=None)
     group.add_argument('--init-method-embedding-std', type=float, default=None)
     group.add_argument('--normalize-embeddings', action='store_true',
