@@ -11,6 +11,92 @@ Megatron-LM and Megatron Core
 
 <div align="left">
 
+## Dragon on GB300: fast training (with the Q16 Mamba-3 state)
+
+This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core v0.20.1, tuned on GB300
+(4 GPUs per node, NVLink 72). It needs:
+
+| Component | Version |
+|---|---|
+| Megatron | this branch |
+| Mamba-3 kernels | `OVHai-LLM/mamba`, branch `sm100-gb300` (sm100 forward / backward, Split Sequence paths, Q16 state) |
+| Transformer Engine | the OVHai TE fork 2.20 (`dragon-v2.20.2`) |
+| FlashAttention | FA4 (`flash_attn.cute`), used by `--dragon-core-attention fa4` |
+
+### Recommended settings (dragon-7A1B, 1 node = 4 GB300, 64k-token packed sequences)
+
+| What | Setting | Why |
+|---|---|---|
+| Parallelism | `--tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall` | Best of the EP sweep at 1 node (EP = GPUs per node; scale EP with the nodes) |
+| MoE kernels | `--moe-grouped-gemm --moe-permute-fusion --moe-router-fusion` | Fused routing / permutation |
+| Shared expert | `--moe-shared-expert-overlap` | Dragon latent MoE: shared FC1 runs under the dispatch, FC2 under the combine (1-4%) |
+| Recompute | `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | With the chunked LCE, 8 recomputed layers fit (~236 GB peak at EP4) and are ~7% faster than 12 |
+| Attention | `--dragon-core-attention fa4` | FlashAttention-4 core attention |
+| Loss | `--quack-chunked-lce` | Chunked linear + cross entropy: the logits are never materialized (~40 GB freed) |
+| Optimizer | `--bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather` | |
+| Process binding | `torchrun --numa-binding=node` | Each rank on its own Grace NUMA node, ~5% faster |
+| Kernel check | `DRAGON_REQUIRE_FAST_KERNELS=1` | Fail instead of silently falling back to slow Mamba-3 / attention paths |
+| Mamba-3 kernels | `M3_SM100=1 M3_BWD_V2=1` | sm100 tcgen05 kernels, V2 backward (~2.5% per step). `M3_FWD_SEG` and `M3_BWD_SS` default to `auto` (Split Sequence forward / backward when the cost model predicts a gain: about -12% per Mamba-3 layer fwd+bwd at 64k, -6% at 32k) |
+
+**Q16 SSM state** (train with the state precision vLLM serves with, `OLALA_SSM_Q16=1`):
+
+```bash
+--mamba3-state-q16                    # M3_STATE_Q16=1: the carried state is Q16-quantized every chunk, straight-through gradients
+--mamba3-state-q16-chunk 256          # quantization interval (32 | 64 | 128 | 256); 256 = vLLM's chunked prefill
+```
+
+Cost: about zero on step time and +~3 GB peak memory at 32k; loss within noise of the fp32 state over 250 iterations.
+
+**Positions and long context.** Keep the attention unwindowed and the scalable-softmax clamp equal to what
+inference uses:
+
+```bash
+--artificial-seq-len 0
+--scalable-softmax-max-pos -1         # log(pos) grows without clamp (vLLM: hf_overrides sliding_window_size=0)
+                                      # or N > 0: clamp at N (vLLM: sliding_window_size=N); 0 = clamp at the attention window
+```
+
+**RL (rollouts from vLLM, logprobs from Megatron).** With these, verl's `rollout_probs_diff_mean` goes from
+0.0074 to 0.0042 with Q16 on both sides:
+
+```bash
+--lce-fp32-logits                     # fp32 logits in the fused loss (vLLM: OLALA_LM_HEAD_FP32=1); +23% on the loss kernel only
+--moe-enable-routing-replay           # replay the experts vLLM routed to (works with --moe-router-fusion)
+```
+
+**Environment switches** (defaults are the tuned settings):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `DRAGON_PAD_LINEAR_IN` | `1` | Attention `linear_in` padded 907 -> 912 rows per super head, so cuBLAS picks the sm100 GEMMs. `0` = TE's Linear |
+| `DRAGON_FUSED_QSCALE` | `1` | Scalable-softmax query scaling in one bf16 pass, no fp32 intermediate |
+| `M3_BWD_SS` / `M3_FWD_SEG` | `auto` | `1` / `0` force the Split Sequence backward / segment forward on or off |
+
+**Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower
+than the settings above and incompatible with block recompute), activation offloading (slower than recompute-8),
+`--overlap-dispatch-backward-with-experts-wgrad` (neutral).
+
+### Example (1 node, 4 GPUs)
+
+```bash
+export M3_SM100=1 M3_BWD_V2=1 DRAGON_REQUIRE_FAST_KERNELS=1
+torchrun --numa-binding=node --nnodes 1 --nproc_per_node 4 pretrain_dragon.py \
+  $MODEL_ARGS \
+  --tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 \
+  --moe-token-dispatcher-type alltoall --moe-grouped-gemm --moe-permute-fusion --moe-router-fusion \
+  --moe-shared-expert-overlap \
+  --recompute-granularity full --recompute-method block --recompute-num-layers 8 \
+  --dragon-core-attention fa4 --quack-chunked-lce \
+  --mamba3-state-q16 --mamba3-state-q16-chunk 256 \
+  --artificial-seq-len 0 --scalable-softmax-max-pos -1 \
+  --bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather \
+  --seq-length 65536 --max-position-embeddings 65536 --micro-batch-size 1 --global-batch-size 16 \
+  $DATA_ARGS $OPTIMIZER_ARGS $CHECKPOINT_ARGS
+```
+
+`$MODEL_ARGS` is the architecture of the checkpoint (layers, mixer pattern, heads, MoE sizes).
+On 1 node at GBS 16 x 64k this runs at about 9.5 s per step.
+
 ## About
 
 This repository contains two components: **Megatron-LM** and **Megatron Core**.
