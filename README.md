@@ -30,13 +30,35 @@ This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core
 | Parallelism | `--tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall` | Best of the EP sweep at 1 node (EP = GPUs per node; scale EP with the nodes) |
 | MoE kernels | `--moe-grouped-gemm --moe-permute-fusion --moe-router-fusion` | Fused routing / permutation |
 | Shared expert | `--moe-shared-expert-overlap` | Dragon latent MoE: shared FC1 runs under the dispatch, FC2 under the combine (1-4%) |
-| Recompute | `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | With the chunked LCE, 8 recomputed layers fit (~236 GB peak at EP4) and are ~7% faster than 12 |
+| MoE grouped GEMM | `--moe-use-grouped-tensor` | TE's native grouped GEMM (one cuBLASLt kernel, CUDA split sizes) instead of a loop of per-expert GEMMs (the expert wgrad was 128 tiny GEMMs per layer and microbatch): **-8.6% step time** at 32k, +1 GB, same losses |
+| Python GC | `--manual-gc --manual-gc-interval 100` | Python's automatic GC paused the training loop at random steps (7-8.7 s steps instead of ~5 s): **-9% mean step time** on top of the grouped GEMM |
+| Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12 |
 | Attention | `--dragon-core-attention fa4` | FlashAttention-4 core attention |
 | Loss | `--quack-chunked-lce` | Chunked linear + cross entropy: the logits are never materialized (~40 GB freed) |
 | Optimizer | `--bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather` | |
 | Process binding | `torchrun --numa-binding=node` | Each rank on its own Grace NUMA node, ~5% faster |
 | Kernel check | `DRAGON_REQUIRE_FAST_KERNELS=1` | Fail instead of silently falling back to slow Mamba-3 / attention paths |
 | Mamba-3 kernels | `M3_SM100=1 M3_BWD_V2=1` | sm100 tcgen05 kernels, V2 backward (~2.5% per step). `M3_FWD_SEG` and `M3_BWD_SS` default to `auto` (Split Sequence forward / backward when the cost model predicts a gain: about -12% per Mamba-3 layer fwd+bwd at 64k, -6% at 32k) |
+
+**Measured gains** (dragon-7A1B, 1 node, EP4, 32k packed SFT sequences, GBS 16, same node per comparison, mean of
+the last 20 of 25 steps; TFLOP/s counted per document with `seqlen_squared_sum`, MFU against 2.5 PFLOP/s dense BF16):
+
+| Settings | Step time | TFLOP/s/GPU | MFU |
+|---|---|---|---|
+| Before (block-8 recompute, per-expert GEMMs, automatic GC) | 5.91 s | 277 | 11.1% |
+| + `--moe-use-grouped-tensor` | 5.41 s (-8.6%) | 300 | 12.0% |
+| + `--manual-gc --manual-gc-interval 100` | 5.05 s (-15%) | 319 | 12.8% |
+| + no recompute (<= 32k) | **4.74 s (-20%)** | **340** | **13.6%** |
+
+Also in this branch: the DDP NaN / Inf grad checks (`--check-for-nan-in-loss-and-grad`, on by default) are validated
+once per step in `finish_grad_sync` instead of with two host syncs per gradient bucket during the last backward
+(112 syncs per step). Disabling the checks altogether (`--no-check-for-nan-in-loss-and-grad`) now only gains ~2%;
+keep them.
+
+Where the remaining time goes (torch profiler, 32k): the step is CPU-launch bound (~93k kernels per step, 76% shorter
+than 10 us, GPU fully idle ~30% of the step), the all-to-all dispatcher needs one device-to-host sync per MoE layer for
+its split sizes, and elementwise kernels take as much GPU time as the GEMMs. CUDA graphs do not apply as is: the
+all-to-all split sizes, the THD `cu_seqlens` / `max_seqlen` and the per-pack Mamba-3 plans change every step.
 
 **Q16 SSM state** (train with the state precision vLLM serves with, `OLALA_SSM_Q16=1`):
 
@@ -84,7 +106,8 @@ torchrun --numa-binding=node --nnodes 1 --nproc_per_node 4 pretrain_dragon.py \
   $MODEL_ARGS \
   --tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 \
   --moe-token-dispatcher-type alltoall --moe-grouped-gemm --moe-permute-fusion --moe-router-fusion \
-  --moe-shared-expert-overlap \
+  --moe-shared-expert-overlap --moe-use-grouped-tensor \
+  --manual-gc --manual-gc-interval 100 \
   --recompute-granularity full --recompute-method block --recompute-num-layers 8 \
   --dragon-core-attention fa4 --quack-chunked-lce \
   --mamba3-state-q16 --mamba3-state-q16-chunk 256 \
@@ -95,7 +118,8 @@ torchrun --numa-binding=node --nnodes 1 --nproc_per_node 4 pretrain_dragon.py \
 ```
 
 `$MODEL_ARGS` is the architecture of the checkpoint (layers, mixer pattern, heads, MoE sizes).
-On 1 node at GBS 16 x 64k this runs at about 9.5 s per step.
+On 1 node at GBS 16 x 64k this ran at about 9.5 s per step before the grouped GEMM and manual GC. At 32k
+(`--seq-length 32768`), drop the three `--recompute-*` flags.
 
 ## About
 
