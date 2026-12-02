@@ -96,7 +96,10 @@ inference uses:
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower
 than the settings above and incompatible with block recompute), activation offloading (slower than recompute-8),
-`--overlap-dispatch-backward-with-experts-wgrad` (neutral).
+`--overlap-dispatch-backward-with-experts-wgrad` (neutral), MXFP8 on the MoE experts
+(`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-mlp-only`: 5.75 s vs 4.78 s per step at 32k, +20%: the quantize /
+transpose kernels cost more than the expert GEMMs save at this size). `--micro-batch-size` must stay 1 with packed
+SFT data (the collate cannot stack packs with different document counts).
 
 ### Example (1 node, 4 GPUs)
 
