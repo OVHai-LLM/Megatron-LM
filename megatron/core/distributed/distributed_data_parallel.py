@@ -704,6 +704,18 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+        # NaN / Inf / large-grad checks of the buckets: one host sync for the whole model
+        groups = [g for g in self.bucket_groups + self.expert_parallel_bucket_groups
+                  if getattr(g, "_deferred_grad_norms", None)]
+        if groups:
+            norms = torch.stack(
+                [n.float() for g in groups for _, n, _, _ in g._deferred_grad_norms]
+            ).cpu()
+            k = 0
+            for g in groups:
+                m = len(g._deferred_grad_norms)
+                g.run_deferred_grad_checks(norms[k:k + m])
+                k += m
 
     def free_overlap_buffers(self):
         """Free overlap param-gather GPU buffers across all bucket groups."""
