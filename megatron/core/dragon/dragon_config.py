@@ -895,9 +895,9 @@ class DragonConfig(TransformerConfig):
         )
 
         # Dragon keeps the older string `cuda_graph_scope`; upstream code reads
-        # `cuda_graph_modules` (an empty list = the whole layer).
+        # `cuda_graph_modules` (an empty list = the whole layer). --cuda-graph-modules (0.20) wins.
         self.cuda_graph_modules, _, _ = normalize_cuda_graph_modules(
-            list(self.cuda_graph_scope or [])
+            self.cuda_graph_modules if self.cuda_graph_modules else list(self.cuda_graph_scope or [])
         )
         self.inference_cuda_graph_scope = normalize_inference_cuda_graph_scope(
             self.inference_cuda_graph_scope, self.cuda_graph_impl

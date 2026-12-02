@@ -2177,6 +2177,12 @@ def _layer_is_graphable(layer, config):
     if not isinstance(layer, GraphableMegatronModule):
         return False
 
+    # Dragon layers are graphed in parts (see DragonLayer.cuda_graph_enabled)
+    from megatron.core.dragon.dragon_layer import DragonLayer
+
+    if isinstance(layer, DragonLayer):
+        return layer.cuda_graph_enabled()
+
     # If cuda_graph_modules is not set, every layer is graphed.
     if not config.cuda_graph_modules:
         return True

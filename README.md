@@ -93,6 +93,7 @@ inference uses:
 | `DRAGON_PAD_LINEAR_IN` | `1` | Attention `linear_in` padded 907 -> 912 rows per super head, so cuBLAS picks the sm100 GEMMs. `0` = TE's Linear |
 | `DRAGON_FUSED_QSCALE` | `1` | Scalable-softmax query scaling in one bf16 pass, no fp32 intermediate |
 | `M3_BWD_SS` / `M3_FWD_SEG` | `auto` | `1` / `0` force the Split Sequence backward / segment forward on or off |
+| `DRAGON_GEODESIC_TRITON` | `1` | Fused geodesic residual update: vLLM's forward kernel (bitwise the same as inference) + a fused backward; fwd+bwd 283 vs 418 us per call, -0.9% step at 32k. `0` = torch.compile'd eager formula |
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower
 than the settings above and incompatible with block recompute), activation offloading (slower than recompute-8),
@@ -100,6 +101,15 @@ than the settings above and incompatible with block recompute), activation offlo
 (`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-mlp-only`: 5.75 s vs 4.78 s per step at 32k, +20%: the quantize /
 transpose kernels cost more than the expert GEMMs save at this size). `--micro-batch-size` must stay 1 with packed
 SFT data (the collate cannot stack packs with different document counts).
+
+**CUDA graphs** (`--cuda-graph-impl transformer_engine --cuda-graph-modules attn moe_router`, with
+`NCCL_GRAPH_REGISTER=0`): supported and loss-exact, but not faster here (32k: `moe_router` 4.50 vs 4.50 s,
+`attn moe_router` 4.63 vs 4.47 s). Attention layers are captured with fixed-size packed metadata
+(`--cuda-graph-thd-max-packed-sequences`, default 512 documents; packs with more documents, or a changed attention
+window, run eagerly); the MoE dispatch / experts / combine stay eager (all-to-all), `moe_preprocess` is incompatible
+with the shared-expert overlap, and Mamba-3 layers are not capturable (host-planned chunk layouts). The profile shows
+why: GPU idle time is launch overhead of the MoE expert path (~25%), the optimizer (~15%) and the backward thread,
+Mamba only ~9% and attention ~1%.
 
 ### Example (1 node, 4 GPUs)
 

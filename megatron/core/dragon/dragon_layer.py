@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import os
 import warnings
 from abc import ABC
 from dataclasses import dataclass, field
@@ -200,6 +201,10 @@ def get_dragon_layer_offset(
         offset = 0
     return offset
 
+# fused Triton forward (vLLM's kernel, bitwise) + backward, see geodesic_triton.py; 0 = torch.compile'd reference
+_GEODESIC_TRITON = os.environ.get("DRAGON_GEODESIC_TRITON", "1") == "1"
+
+
 class DragonGeodesicNorm(nn.Module):
     def __init__(self, config: DragonConfig, layer_idx: int):
         super().__init__()
@@ -208,12 +213,19 @@ class DragonGeodesicNorm(nn.Module):
         self.bias = nn.Parameter(torch.tensor(0.))
         self.clamp = torch.pi/4
         self.register_buffer("layer_idx", torch.tensor(layer_idx), persistent=False)
+        self.depth = int(layer_idx)  # = vLLM's layer_idx + 1 (Megatron layer numbers are 1-based)
         if config.sequence_parallel:
             setattr(self.scale, 'tp_sync', True)
             setattr(self.bias, 'tp_sync', True)
 
-    @torch.compile
     def forward(self, x, g):
+        if _GEODESIC_TRITON and x.is_cuda:
+            from megatron.core.dragon.geodesic_triton import geodesic_norm
+            return geodesic_norm(x, g, self.scale, self.bias, self.depth, self.clamp)
+        return self._forward_reference(x, g)
+
+    @torch.compile
+    def _forward_reference(self, x, g):
         """
         x: residual;
         g: ffn(x) or attn(x);
@@ -413,6 +425,7 @@ class DragonLayer(GraphableMegatronModule, BaseDragonLayer):
         if hasattr(self.mlp, 'set_layer_number'):
             self.mlp.set_layer_number(self.layer_number)
         self.is_moe_layer = layer_mlp_type == 'm'
+        self.layer_mixer_type = layer_mixer_type
 
         self.recompute_mlp = False
         self.recompute_pre_mlp_layernorm = False
@@ -494,6 +507,13 @@ class DragonLayer(GraphableMegatronModule, BaseDragonLayer):
         # this is only used to uniquely identify decode and non-decode cuda graph
         # runners in the cuda graph manager
         kwargs.pop("dynamic_inference_decode_only", None)
+        # the (python) attention window of the eager warmup steps is baked into the captured mixer graph
+        self._cg_window = kwargs.get("window_size", None)
+        residual = self._forward_mixer_block(*args, **kwargs)
+        return self._forward_mlp_block(residual, kwargs.get("inference_context", None))
+
+    def _forward_mixer_block(self, *args, **kwargs):
+        """Mixer, its output projection and the residual update: the residual after the mixer."""
         residual, x_in, hidden_states, y_mixer = self._forward_mixer(*args, **kwargs) # (L, B, H, D)
         if self.config.mixer_gn:
             y_mixer = self._torch_compiled_headwise_norm(y_mixer)
@@ -518,9 +538,14 @@ class DragonLayer(GraphableMegatronModule, BaseDragonLayer):
             residual = self._torch_compiled_residual_write(residual, y_mixer, self.b, self.a)
         else:
             residual = self._compiled_ddl_mixer(residual, k_in=y_mixer, v_in=x_in, context=hidden_states, scalar=self.a)
-        
-        hidden_states = self.pre_mlp_norm(residual)
+        return residual
 
+    def _forward_mlp_block(self, residual, inference_context=None, mlp_output_with_bias=None):
+        """Pre-MLP norm, MLP / MoE and the residual update: the layer output.
+
+        mlp_output_with_bias: the MoE output already computed (CUDA graph replay of the router, see
+        _te_cuda_graph_replay); the norm and MLP are then skipped. (The pre-MLP norm was computed twice here before:
+        _forward_mlp recomputes it from the residual.)"""
         # When fp8_mlp_only is enabled, the block-level FP8 context is disabled,
         # so we apply it here to wrap only the MLP/MoE computation.
         if self.config.fp8 and self.config.fp8_mlp_only:
@@ -534,8 +559,11 @@ class DragonLayer(GraphableMegatronModule, BaseDragonLayer):
             from contextlib import nullcontext
             mlp_fp8_context = nullcontext()
 
-        with mlp_fp8_context:
-            x_in, hidden_states, out = self._forward_mlp(residual, hidden_states, kwargs.get("inference_context", None))
+        if mlp_output_with_bias is not None:
+            x_in, hidden_states, out = residual, None, mlp_output_with_bias
+        else:
+            with mlp_fp8_context:
+                x_in, hidden_states, out = self._forward_mlp(residual, None, inference_context)
 
         y_mlp = out[0]
 
@@ -755,230 +783,177 @@ class DragonLayer(GraphableMegatronModule, BaseDragonLayer):
             apply_prefix_mapping(sharded_state_dict, prefixed_map)
         return sharded_state_dict
 
+    # ------------------------------------------------------------------------------------------------------------
+    # CUDA graphs (--cuda-graph-impl transformer_engine --cuda-graph-modules ...)
+    #
+    # Dragon packs documents (THD, cu_seqlens), and its MoE uses the all-to-all dispatcher, whose split sizes come
+    # from the host: a layer is graphed in parts.
+    #   attn / mamba: the mixer of attention (V, T) / Mamba-3 (M) layers, its output projection and the geodesic
+    #                 residual update. The packed-sequence metadata are graph inputs of fixed size: cu_seqlens padded
+    #                 with empty documents to --cuda-graph-thd-max-packed-sequences + 1 entries, the in-document
+    #                 positions, and max_seqlen = the sequence length.
+    #   moe_router (+ moe_preprocess): the pre-MLP norm, the router (and the dispatcher's preprocessing).
+    # Dispatch, experts, combine and the second geodesic update run eagerly after the graph.
+    # ------------------------------------------------------------------------------------------------------------
+
+    def _cg_mixer_graphed(self) -> bool:
+        from megatron.core.transformer.enums import CudaGraphModule
+        modules = self.config.cuda_graph_modules or []
+        if self.layer_mixer_type in ("V", "T"):
+            return CudaGraphModule.attn in modules
+        if self.layer_mixer_type == "M":
+            return CudaGraphModule.mamba in modules
+        return False
+
+    def _cg_router_graphed(self) -> bool:
+        from megatron.core.transformer.enums import CudaGraphModule
+        return self.is_moe_layer and CudaGraphModule.moe_router in (self.config.cuda_graph_modules or [])
+
+    def cuda_graph_enabled(self) -> bool:
+        """Whether some part of this layer is captured (see the section comment)."""
+        from megatron.core.transformer.enums import CudaGraphModule
+        modules = self.config.cuda_graph_modules or []
+        assert modules, (
+            "Dragon CUDA graphs need an explicit --cuda-graph-modules (attn, mamba, moe_router, moe_preprocess): "
+            "the whole layer cannot be captured (all-to-all MoE dispatch)"
+        )
+        assert CudaGraphModule.moe not in modules and CudaGraphModule.mlp not in modules, (
+            "Dragon CUDA graphs: the whole MLP / MoE cannot be captured (all-to-all dispatch); use moe_router"
+        )
+        assert not self.config.use_ddl, "Dragon CUDA graphs: DDL residuals are not supported"
+        assert not (CudaGraphModule.moe_preprocess in modules and self.config.moe_shared_expert_overlap), (
+            "Dragon CUDA graphs: moe_preprocess cannot be captured with --moe-shared-expert-overlap (the shared "
+            "expert's communication state machine runs inside the preprocess); use moe_router"
+        )
+        return self._cg_mixer_graphed() or self._cg_router_graphed()
+
+    def _cg_max_docs(self) -> int:
+        cap = self.config.cuda_graph_thd_max_packed_sequences
+        return int(cap) if cap else 512
+
     def get_layer_static_inputs(self, seq_length, micro_batch_size):
-        """
-        Get the static inputs for the transformer layer. Besides the hidden_states that is
-        generated in GraphableMegatronModule, we also add the attention_mask.
-
-        Returns:
-            Dict[str, torch.Tensor]: A dictionary containing the static inputs for the layer.
-        """
-        static_inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
-
-        if not isinstance(self.mixer, IdentityOp) and (
-            not self.config.cuda_graph_scope or 'mixer' in self.config.cuda_graph_scope
-        ):
-            slen_per_cp = seq_length // self.config.context_parallel_size
-            static_inputs["attention_mask"] = (
-                ~(torch.tril(torch.ones((slen_per_cp, seq_length))).bool())
-                .to(torch.cuda.current_device())
-                .reshape(1, 1, slen_per_cp, seq_length)
-                .tile(micro_batch_size, 1, 1, 1)
-            )
+        """hidden_states [T, 1, h] (T = seq_length * micro_batch_size, the flattened pack) and, when the mixer is
+        captured, the packed-sequence metadata of fixed size (one document: [0, T, T, ...])."""
+        T = seq_length * micro_batch_size
+        dev = torch.cuda.current_device()
+        static_inputs = {
+            "hidden_states": torch.ones((T, 1, self.config.hidden_size), dtype=torch.bfloat16, requires_grad=True,
+                                        device=dev)
+        }
+        if self._cg_mixer_graphed():
+            cu = torch.full((self._cg_max_docs() + 1,), T, dtype=torch.int32, device=dev)
+            cu[0] = 0
+            static_inputs["cu_seqlens_q"] = cu
+            static_inputs["position_ids"] = torch.arange(T, dtype=torch.long, device=dev)
         return static_inputs
 
     def _get_submodules_under_cudagraphs(self):
-        """
-        Get the submodules that are covered by cudagraphs.
-        """
-        if not self.config.cuda_graph_scope:
-            return super()._get_submodules_under_cudagraphs()
-
+        """The submodules whose parameters are used inside the graph (their forward pre-hooks, e.g. the param
+        all-gather of the distributed optimizer, are triggered manually before each replay)."""
         submodules = []
-        if 'mixer' in self.config.cuda_graph_scope:
-            submodules += [
-                self.attention,
-            ]
-        if (not self.is_moe_layer and 'mlp' in self.config.cuda_graph_scope) or (
-            self.is_moe_layer and 'moe' in self.config.cuda_graph_scope
-        ):
-            submodules += [self.mlp]
-        elif self.is_moe_layer and 'moe_router' in self.config.cuda_graph_scope:
-            submodules += [self.mlp.router]
-            if (
-                self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
-            ):
-                submodules += [self.mlp.shared_experts]
-        return submodules
+        if self._cg_mixer_graphed():
+            submodules += [self.mixer, self.mixer_proj, self.geodesic_mixer if self.config.use_geodesic_norm else None]
+            if self.config.mixer_gn:
+                submodules += [self.mixer_norm]
+        if self._cg_router_graphed():
+            submodules += [self.pre_mlp_norm, self.mlp.router]
+        return [m for m in submodules if m is not None]
+
+    def _cg_packed_seq_params(self, cu_seqlens, position_ids, T):
+        return PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu_seqlens, cu_seqlens_kv=cu_seqlens,
+                               max_seqlen_q=T, max_seqlen_kv=T, position_ids=position_ids)
 
     def _te_cuda_graph_capture(self, *args, **kwargs):
-        """
-        CUDA Graph capture for this layer using TE interface.
-        There are some differences from the normal pass:
-        1. In some conditions CUDA graph cannot cover the entire layer. The `cuda_graph_scope`
-           attribute can be set to control the scope of the CUDA graph.
-        2. If context is None, it cannot be returned as output.
-        """
-        context = None
-        if not self.config.cuda_graph_scope or 'mixer' in self.config.cuda_graph_scope:
-            hidden_states, context = self._forward_mixer(*args, **kwargs)
-        else:
-            if len(args) > 0:
-                hidden_states = args[0]
-            else:
-                hidden_states = kwargs.pop("hidden_states")
+        """The captured function: [mixer block] -> [pre-MLP norm + router (+ preprocess)].
 
-        if (
-            not self.config.cuda_graph_scope
-            or (not self.is_moe_layer and 'mlp' in self.config.cuda_graph_scope)
-            or (
-                self.is_moe_layer
-                and (
-                    'moe' in self.config.cuda_graph_scope
-                    or 'moe_router' in self.config.cuda_graph_scope
-                )
-            )
-        ):
-            hidden_states = self._forward_mlp(hidden_states)
-        if not isinstance(hidden_states, list) and not isinstance(hidden_states, tuple):
-            cuda_graph_outputs = [hidden_states]
-        else:
-            cuda_graph_outputs = list(hidden_states)
-        if context is not None:
-            cuda_graph_outputs.append(context)
-        return tuple(cuda_graph_outputs)
+        Outputs: (residual,) without the router; else the MoE early-return tensors followed by the residual."""
+        hidden_states = args[0] if args else kwargs.pop("hidden_states")
+        residual = hidden_states
+        if self._cg_mixer_graphed():
+            T = hidden_states.shape[0]
+            psp = self._cg_packed_seq_params(kwargs["cu_seqlens_q"], kwargs["position_ids"], T)
+            residual = self._forward_mixer_block(hidden_states, packed_seq_params=psp,
+                                                 window_size=getattr(self, "_cg_window", None))
+            self._cg_captured_window = getattr(self, "_cg_window", None)
+            log_single_rank(logger, logging.INFO, f"Dragon layer {self.layer_number}: capturing the "
+                            f"{self.layer_mixer_type} mixer, window {self._cg_captured_window}, "
+                            f"{self._cg_max_docs()} documents max")
+        if not self._cg_router_graphed():
+            return (residual,)
+        pre_mlp = self.pre_mlp_norm(residual)
+        outputs = self.mlp(pre_mlp)  # MoELayer early-returns the router (+ preprocess) tensors while capturing
+        return tuple(list(outputs) + [residual])
+
+    def _cg_pad_packed(self, packed_seq_params, T):
+        """cu_seqlens padded with empty documents to the captured size, and the positions (None: eager fallback)."""
+        cu = packed_seq_params.cu_seqlens_q
+        cap = self._cg_max_docs() + 1
+        n = cu.numel()  # host-known shape: no sync
+        if n > cap:
+            return None
+        if n < cap:
+            cu = torch.cat([cu.to(torch.int32), cu[-1:].to(torch.int32).expand(cap - n)])
+        pos = packed_seq_params.position_ids
+        assert pos is not None and pos.numel() == T, "Dragon CUDA graphs need packed_seq_params.position_ids"
+        return cu.contiguous(), pos.reshape(T).to(torch.long)
 
     def _te_cuda_graph_replay(self, *args, **kwargs):
-        """
-        CUDA graph replay for this layer and microbatch `self.current_microbatch` using TE
-        interface. TransformerEngine versions>=1.10 allow keyword arguments with CUDA graph.
-        However, CUDA graph accepts only Tensor inputs.
-        Hence, `inference_context` and `packed_seq_params` are excluded from input list.
-        """
-        context = None
-        if self.config.cuda_graph_scope and 'mixer' not in self.config.cuda_graph_scope:
-            hidden_states, context = self._forward_mixer(*args, **kwargs)
-            args = (hidden_states,)
-            kwargs = {}
-
-        assert (kwargs.get('inference_context') is None) and (
-            kwargs.get('packed_seq_params') is None
-        ), (
-            "CUDA graph accepts only Tensor inputs. "
-            "inference_context and packed_seq_params are excluded from input list. "
-            "For inference cuda graph, please use cuda_graph_impl=local instead."
-        )
-
-        cuda_graph_output = list(super()._te_cuda_graph_replay(*args, **kwargs))
-
-        if kwargs.get('context') is not None:
-            context = cuda_graph_output.pop()
-
-        if (
-            not self.config.cuda_graph_scope
-            or (not self.is_moe_layer and 'mlp' in self.config.cuda_graph_scope)
-            or (self.is_moe_layer and 'moe' in self.config.cuda_graph_scope)
-        ):
-            # CUDA Graph captures the whole MLP/MoE part. CUDA Graph output is the layer output.
-            assert len(cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
-            output = cuda_graph_output.pop()
-        elif self.is_moe_layer and 'moe_router' in self.config.cuda_graph_scope:
-            # CUDA Graph partially captures the MoE.
-            # The rest of the layer should go to the normal pass.
-            shared_expert_output, routing_map, residual = None, None, None
-            mlp_residual = cuda_graph_output.pop()
-            if (
-                self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
-            ):
-                # The shared expert output is the fourth element in the CUDA graph output.
-                shared_expert_output = cuda_graph_output.pop()
-
-            # Split cudagraph outputs into function outputs and attribute outputs, and
-            # process them separately. Function outputs should have three tensors.
-            func_output, attr_outputs = cuda_graph_output[:3], cuda_graph_output[3:]
-            if 'moe_preprocess' in self.config.cuda_graph_scope:
-                hidden_states, probs, residual = func_output
-                valid_cudagraph_attrs = self.mlp.token_dispatcher.valid_cudagraph_attrs
-                assert len(attr_outputs) == len(
-                    valid_cudagraph_attrs
-                ), f"attr_outputs: {len(attr_outputs)} != {len(valid_cudagraph_attrs)}"
-                for i, attr_name in enumerate(valid_cudagraph_attrs):
-                    hier_attr_name = attr_name.split('.')
-                    attr = self.mlp.token_dispatcher
-                    for name in hier_attr_name[:-1]:
-                        attr = getattr(attr, name)
-                    setattr(attr, hier_attr_name[-1], attr_outputs[i])
-            else:
-                hidden_states, probs, routing_map = func_output
-                assert not attr_outputs, "cuda_graph_attr_outputs should be empty"
-
-            # Resume the MoELayer forward pass from the end of the CUDA graph scope.
-            # The MoE layer will skip redundant computations when we pass in the calculated values
-            # through the keyword arguments. See MoELayer.forward docstring for more details.
-            nvtx_range_push(suffix="mlp")
-            self.mlp.cudagraph_tensor_store.set(
-                hidden_states=hidden_states,
-                probs=probs,
-                routing_map=routing_map,
-                residual=residual,
-                shared_expert_output=shared_expert_output,
-            )
-            mlp_output_with_bias = self.mlp(hidden_states)
-            self.mlp.cudagraph_tensor_store.clear()
-            nvtx_range_pop(suffix="mlp")
-
-            output = self._forward_post_mlp(mlp_output_with_bias, mlp_residual)
+        hidden_states = args[0] if args else kwargs.pop("hidden_states")
+        packed = kwargs.get("packed_seq_params")
+        T = hidden_states.shape[0]
+        graph_kwargs = {}
+        if self._cg_mixer_graphed():
+            padded = None if packed is None else self._cg_pad_packed(packed, T)
+            window = kwargs.get("window_size", None)
+            if padded is None or window != getattr(self, "_cg_captured_window", None):
+                # no packing / more documents than captured / attention window changed (sliding-window schedule):
+                # this microbatch runs eagerly
+                self._cg_fallbacks = getattr(self, "_cg_fallbacks", 0) + 1
+                if self._cg_fallbacks in (1, 10, 100, 1000, 10000):
+                    log_single_rank(logger, logging.WARNING,
+                                    f"Dragon layer {self.layer_number}: {self._cg_fallbacks} eager fallbacks "
+                                    f"(documents per pack > --cuda-graph-thd-max-packed-sequences "
+                                    f"{self._cg_max_docs()}, or window {window} != captured "
+                                    f"{getattr(self, '_cg_captured_window', None)})")
+                return self.forward(hidden_states, **kwargs)
+            graph_kwargs["cu_seqlens_q"], graph_kwargs["position_ids"] = padded
+            graph_input = hidden_states
         else:
-            # CUDA Graph does not capture the MLP/MoE part at all.
-            output = self._forward_mlp(*cuda_graph_output)
-        return output, context
+            graph_input = self._forward_mixer_block(hidden_states, **kwargs)
 
-    def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
-        """Helper function to get tensor arguments for TE CUDA graph."""
-        cudagraph_args, cudagraph_kwargs = super()._get_te_cuda_graph_replay_args(*args, **kwargs)
+        if not getattr(self, "_cg_replayed", False):
+            self._cg_replayed = True
+            log_single_rank(logger, logging.INFO, f"Dragon layer {self.layer_number}: first CUDA graph replay")
+        outputs = list(GraphableMegatronModule._te_cuda_graph_replay(self, graph_input, **graph_kwargs))
+        residual = outputs.pop()
+        if not self._cg_router_graphed():
+            return self._forward_mlp_block(residual, kwargs.get("inference_context", None))
 
-        assert (
-            len(cudagraph_args) == 1
-        ), "Exactly one positional argument `hidden_states` is expected."
-        hidden_states = cudagraph_args[0]
-
-        try:
-            import transformer_engine.pytorch as te  # pylint: disable=unused-import
-
-            def get_zero_attention_mask(slen_per_tpcp, micro_batch_size):
-                sequence_parallel = self.config.sequence_parallel
-                tensor_model_parallel_size = self.config.tensor_model_parallel_size
-                slen_per_cp = (
-                    slen_per_tpcp * tensor_model_parallel_size
-                    if sequence_parallel
-                    else slen_per_tpcp
-                )
-                slen = slen_per_cp * self.config.context_parallel_size
-                return torch.zeros(
-                    (micro_batch_size, 1, slen_per_cp, slen),
-                    dtype=torch.bool,
-                    device=torch.cuda.current_device(),
-                )
-
-            if not is_te_min_version("1.10.0"):
-                # TE version < 1.10.0 does not support keyword arguments with CUDA graph.
-                for k, v in cudagraph_kwargs.items():
-                    if k == "attention_mask":
-                        if v is not None:
-                            cudagraph_args.append(v)
-                            cudagraph_kwargs[k] = None
-                        else:
-                            cudagraph_args.append(
-                                get_zero_attention_mask(
-                                    hidden_states.size(0), hidden_states.size(1)
-                                )
-                            )
-                    elif k != 'is_first_microbatch':
-                        assert v is None, "Keyword Arguments not supported with CUDA graph."
-            elif (
-                'attention_mask' in cudagraph_kwargs and cudagraph_kwargs['attention_mask'] is None
-            ):
-                # The attention_mask can be None when there is no padding to the input sequence.
-                # However, an attention_mask Tensor must be passed into cudagraph for replay, so
-                # we create an equivalent zero Tensor as the attention_mask.
-                cudagraph_kwargs["attention_mask"] = get_zero_attention_mask(
-                    hidden_states.size(0), hidden_states.size(1)
-                )
-        except ImportError:
-            raise RuntimeError("CUDAGraph requires TransformerEngine, but not installed")
-        return tuple(cudagraph_args), cudagraph_kwargs
+        # resume the MoE after the graphed router (as TransformerLayer._te_cuda_graph_replay_impl)
+        from megatron.core.transformer.enums import CudaGraphModule
+        shared_expert_output, routing_map = None, None
+        if self.config.moe_shared_expert_intermediate_size is not None and not self.config.moe_shared_expert_overlap:
+            shared_expert_output = outputs.pop()
+        if CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules:
+            (moe_hidden, probs), attr_outputs = outputs[:2], outputs[2:]
+            valid_cudagraph_attrs = self.mlp.token_dispatcher.valid_cudagraph_attrs
+            assert len(attr_outputs) == len(valid_cudagraph_attrs), (len(attr_outputs), valid_cudagraph_attrs)
+            for i, attr_name in enumerate(valid_cudagraph_attrs):
+                names = attr_name.split(".")
+                obj = self.mlp.token_dispatcher
+                for name in names[:-1]:
+                    obj = getattr(obj, name)
+                setattr(obj, names[-1], attr_outputs[i])
+        else:
+            assert len(outputs) == 3, f"graph outputs: expected [hidden_states, probs, routing_map], {len(outputs)}"
+            moe_hidden, probs, routing_map = outputs
+        nvtx_range_push(suffix="mlp")
+        self.mlp.cudagraph_tensor_store.set(hidden_states=moe_hidden, probs=probs, routing_map=routing_map,
+                                            shared_expert_output=shared_expert_output)
+        mlp_output_with_bias = self.mlp(moe_hidden)
+        self.mlp.cudagraph_tensor_store.clear()
+        nvtx_range_pop(suffix="mlp")
+        return self._forward_mlp_block(residual, mlp_output_with_bias=mlp_output_with_bias)
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """
