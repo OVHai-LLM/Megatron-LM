@@ -93,6 +93,7 @@ inference uses:
 | `DRAGON_PAD_LINEAR_IN` | `1` | Attention `linear_in` padded 907 -> 912 rows per super head, so cuBLAS picks the sm100 GEMMs. `0` = TE's Linear |
 | `DRAGON_FUSED_QSCALE` | `1` | Scalable-softmax query scaling in one bf16 pass, no fp32 intermediate |
 | `M3_BWD_SS` / `M3_FWD_SEG` | `auto` | `1` / `0` force the Split Sequence backward / segment forward on or off |
+| `DRAGON_QUACK_EXPERTS` | `0` | `1` (recommended) = routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py): no 256-token padding per expert, relu² + router-prob scaling in the GEMM epilogues, d(prob) in the dgrad epilogue, one varlen-K GEMM per weight gradient accumulated into main_grad. 32k: -8.6% step (bench), -14.5% on real data, -22 GB peak memory, same losses |
 | `DRAGON_GEODESIC_TRITON` | `1` | Fused geodesic residual update: vLLM's forward kernel (bitwise the same as inference) + a fused backward; fwd+bwd 283 vs 418 us per call, -0.9% step at 32k. `0` = torch.compile'd eager formula |
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower
@@ -101,6 +102,19 @@ than the settings above and incompatible with block recompute), activation offlo
 (`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-mlp-only`: 5.75 s vs 4.78 s per step at 32k, +20%: the quantize /
 transpose kernels cost more than the expert GEMMs save at this size). `--micro-batch-size` must stay 1 with packed
 SFT data (the collate cannot stack packs with different document counts).
+
+**Quack experts and precision-aware optimizer** (32k, 1 node, EP4, same node; real data = finetune from the base
+checkpoint, 40 iterations, losses equal to 1e-4 at every iteration):
+
+| Arm | Bench step | Real-data step | TFLOP/s/GPU (real) | Peak memory |
+|---|---|---|---|---|
+| TE grouped tensor (default) | 4.53 s | 5.12 s | 316 | 161 GB |
+| `DRAGON_QUACK_EXPERTS=1` | 4.14 s | 4.38 s | 370 | 138 GB |
+| `--use-precision-aware-optimizer` | 4.62 s (other node, ref 4.71-4.78) | 4.85 s | 334 | |
+
+The precision-aware optimizer changes the layout of the saved optimizer state: check that existing checkpoints
+resume before switching a running training. Measured and not useful here: HybridEP (+2.5%) and DeepEP (+58%)
+dispatchers, no `--overlap-param-gather` (neutral), shared-expert overlap (neutral), router padding (fp8 only).
 
 **CUDA graphs** (`--cuda-graph-impl transformer_engine --cuda-graph-modules attn moe_router`, with
 `NCCL_GRAPH_REGISTER=0`): supported and loss-exact, but not faster here (32k: `moe_router` 4.50 vs 4.50 s,

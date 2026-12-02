@@ -949,6 +949,29 @@ class TEGroupedMLP(MegatronModule):
             output (torch.Tensor): The output of the local experts.
         """
 
+        # Dragon: routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py)
+        if getattr(self, "_quack_experts", None) is None:
+            from megatron.core.dragon import quack_experts as _qe
+
+            reason = _qe.quack_experts_supported(self) if _qe.QUACK_EXPERTS else "off"
+            self._quack_experts = not reason
+            if _qe.QUACK_EXPERTS and reason:
+                logger.warning(f"DRAGON_QUACK_EXPERTS=1 ignored: {reason}")
+        if (
+            self._quack_experts
+            and output_buffer is None
+            and grad_input_buffer is None
+            and permuted_local_hidden_states.shape[0] > 0
+        ):
+            from megatron.core.dragon.quack_experts import quack_experts_forward
+
+            return (
+                quack_experts_forward(
+                    self, permuted_local_hidden_states, tokens_per_expert, permuted_probs
+                ),
+                None,
+            )
+
         # Call fused impl if enabled
         if self._with_fused_impl:
             output = self._fused_forward(
