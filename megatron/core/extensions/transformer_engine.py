@@ -1490,6 +1490,17 @@ class TELinear(te.pytorch.Linear):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Forward."""
+        # Dragon: the same GEMMs without TE's per-call module logic when nothing fancy is on (bf16, TP 1)
+        from megatron.core.dragon.fast_linear import fast_linear_forward, fast_linear_ok
+
+        if os.environ.get("DRAGON_FAST_LINEAR_CHECK") == "1":  # debug: compare both paths, use TE's
+            _chk = None
+            if fast_linear_ok(self, x):
+                with torch.no_grad():
+                    _chk = fast_linear_forward(self, x.detach())
+        elif fast_linear_ok(self, x):
+            self.is_first_microbatch = False
+            return fast_linear_forward(self, x)
         _is_first_microbatch = _resolve_is_first_microbatch(self)
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
@@ -1498,6 +1509,20 @@ class TELinear(te.pytorch.Linear):
                 x, is_first_microbatch=_is_first_microbatch, **_te_alpha_kwargs(self)
             )
         self.is_first_microbatch = False
+        if os.environ.get("DRAGON_FAST_LINEAR_CHECK") == "1" and not getattr(self, "_dragon_chk_done", False):
+            self._dragon_chk_done = True
+            _o = out[0] if self.te_return_bias else out
+            _b = out[1] if self.te_return_bias else None
+            if _chk is None:
+                print(f"[fastlin-check] {type(self).__name__} {tuple(self.weight.shape) if hasattr(self,'weight') else None}"
+                      f" x={x.dtype} SKIPPED", flush=True)
+            else:
+                _d = (_o.float() - _chk[0].float()).abs().max().item()
+                _bd = None if _b is None else (_b.float() - _chk[1].float()).abs().max().item()
+                print(f"[fastlin-check] {type(self).__name__} w={tuple(self.weight.shape)} x={tuple(x.shape)}"
+                      f" {x.dtype} stride={x.stride()} bias={getattr(self,'bias',None) is not None}"
+                      f" ret_bias={self.te_return_bias} maxdiff={_d:.3e} biasdiff={_bd} "
+                      f"teshape={tuple(_o.shape)} fshape={tuple(_chk[0].shape)}", flush=True)
 
         # TE only returns a tuple when return_bias is True, otherwise
         # it returns a single Tensor, we always want to return two
