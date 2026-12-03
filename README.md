@@ -33,7 +33,7 @@ This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core
 | MoE experts | `DRAGON_QUACK_EXPERTS=1` (default) | Routed experts on Quack varlen grouped GEMMs (SonicMoE-style, see below): **-9% step (bench), -15% on real data, -22 GB** vs the TE grouped tensor |
 | MoE grouped GEMM | `--moe-use-grouped-tensor` | TE's native grouped GEMM (one cuBLASLt kernel, CUDA split sizes) instead of a loop of per-expert GEMMs (the expert wgrad was 128 tiny GEMMs per layer and microbatch): **-8.6% step time** at 32k, +1 GB, same losses. Only used with `DRAGON_QUACK_EXPERTS=0` (and the fp8 / fallback cases) |
 | Python GC | `--manual-gc --manual-gc-interval 100` | Python's automatic GC paused the training loop at random steps (7-8.7 s steps instead of ~5 s): **-9% mean step time** on top of the grouped GEMM |
-| Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k with the TE experts, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12. **With the Quack experts, 64k fits without recompute** (`RECOMPUTE=none`: 237 GB peak, bench): 4.48 s vs 4.58 s (block 4, 222 GB) and 4.72 s (block 8, 200 GB) per 524k-token step, **-5%**; check the peak on real data (routing imbalance) before using it |
+| Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k with the TE experts, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12. **With the Quack experts, 64k fits without recompute** (`RECOMPUTE=none`: 237 GB peak, bench): 4.48 s vs 4.58 s (block 4, 222 GB) and 4.72 s (block 8, 200 GB) per 524k-token step, **-5%**; with the base model's real routing (single grouped weight): 4.54 vs 4.84 s, **-6.3%**, 238 GB peak |
 | Attention | `--dragon-core-attention fa4` | FlashAttention-4 core attention |
 | Loss | `--quack-chunked-lce` | Chunked linear + cross entropy: the logits are never materialized (~40 GB freed) |
 | Optimizer | `--bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather` | |
@@ -68,6 +68,17 @@ Where the remaining time goes (torch profiler, 32k): the step is CPU-launch boun
 than 10 us, GPU fully idle ~30% of the step), the all-to-all dispatcher needs one device-to-host sync per MoE layer for
 its split sizes, and elementwise kernels take as much GPU time as the GEMMs. CUDA graphs do not apply as is: the
 all-to-all split sizes, the THD `cu_seqlens` / `max_seqlen` and the per-pack Mamba-3 plans change every step.
+Measured on the current defaults (Quack experts, grouped weight): removing the MoE dispatcher's host sync would gain
+at most 0.3% (forced static routing A/B), the GPU-driven dispatchers are slower (HybridEP drop-less +7%, +46 GB);
+`--timing-log-level 0` (no timer syncs / barriers) is within noise; the Mamba-3 kernels are bound by CUDA-core
+operand / epilogue work (12-15% of tensor-core peak) and their knobs (`M3_FWD_SEG`, `M3_BWD_SS*`) are already at their best.
+
+**Checkpoints** (dragon-7A1B, 1 node, model + optimizer = 82 GB, torch_dist): a save blocks ~30 s and a load ~36 s;
+resume is exact (same losses after the resume). Writing to the local NVMe RAID (12.7 GB/s) instead of NFS (6.1 GB/s)
+does not shorten it: the time is in Megatron's save pipeline (~0.9 GB/s per rank). `--async-save
+--use-persistent-ckpt-worker --async-ckpt-use-cpu-shm` (needs `nvidia-resiliency-ext`, unpacked in
+`$DRAGON_ROOT/env/nvrx-0.7.1`, add it to `PYPRE`) blocks ~17 s and slows the next two steps by ~6 s; without
+`--async-ckpt-use-cpu-shm` the CUDA-IPC worker runs out of GPU memory. `--dist-ckpt-optim-fully-reshardable` saves in 56 s.
 
 **Q16 SSM state** (train with the state precision vLLM serves with, `OLALA_SSM_Q16=1`):
 
@@ -105,7 +116,8 @@ inference uses:
 | `DRAGON_QUACK_EXPERTS` | `1` | Routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py): no 256-token padding per expert, relu² + router-prob scaling in the GEMM epilogues, d(prob) in the dgrad epilogue, one varlen-K GEMM per weight gradient accumulated into main_grad. 32k: -9% step (bench), -15% on real data, -22 GB peak memory, same losses. Falls back to TE (one warning) for fp8/fp4, expert TP, other activations, bias, offloading / moe_act recompute. `0` = TE grouped tensor path |
 | `DRAGON_OPT_FOREACH` | `1` | Distributed optimizer: bf16 -> fp32 main-grad and fp32 -> bf16 param copies as multi-tensor copies (~100 shards per kernel) instead of one kernel per parameter shard (thousands with 64 local experts): copies 83 -> 13 ms per step, bitwise the same. `0` = per-parameter loops |
 | `DRAGON_MOE_IDX_SORT` | `1` | All-to-all dispatcher: the sort / unsort of the received chunks by local expert as one row permutation per layer and microbatch (megatron/core/dragon/moe_chunk_sort.py) instead of TE's sort_chunks_by_index rebuilding its row map 4 times; 741 -> 502 us per layer, bitwise the same. `0` = TE fused sort |
-| `NVTE_GROUPED_LINEAR_SINGLE_PARAM` | unset | `1` with `--moe-single-grouped-weight`: one [E, F, K] parameter per expert matrix instead of 64 (TE GroupedTensor; Quack experts use it directly, no per-call weight stacks). Optimizer step 141 -> 22-48 ms, **-6.7% step (bench), -11% on real data**, same losses. Model checkpoints keep the per-expert keys; validate the resume of an existing run before switching |
+| `NVTE_GROUPED_LINEAR_SINGLE_PARAM` | unset | `1` with `--moe-single-grouped-weight`: one [E, F, K] parameter per expert matrix instead of 64 (TE GroupedTensor; Quack experts use it directly, no per-call weight stacks). Optimizer step 141 -> 22-48 ms, **-6.7% step (bench), -11% on real data**, same losses. Model checkpoints keep the per-expert keys (a `--finetune` start from any checkpoint works), but the distributed-optimizer state does not convert: resuming a run saved without it fails (bucket layout mismatch; the fully reshardable optimizer format does not support GroupedTensor parameters either). Use it for new runs |
+| `DRAGON_M3_FUSED_ADT` | `1` | Mamba-3: the decay / step-size prologue (`-softplus(A)` clamp, `softplus(dt + dt_bias)`, product) as one Triton kernel forward and one backward instead of ~8 / ~12, and the fp32 casts of the six small Mamba-3 parameters grouped (megatron/core/dragon/mamba3_adt.py); bitwise the same except the last bits of d dt_bias. `0` = eager |
 | `DRAGON_GEODESIC_TRITON` | `1` | Fused geodesic residual update: vLLM's forward kernel (bitwise the same as inference) + a fused backward; fwd+bwd 283 vs 418 us per call, -0.9% step at 32k. `0` = torch.compile'd eager formula |
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower

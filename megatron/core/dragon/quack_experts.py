@@ -29,6 +29,36 @@ QUACK_EXPERTS = os.environ.get("DRAGON_QUACK_EXPERTS", "1") == "1"
 TUNED = False
 
 _DUMMY = {}
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _row_scale_kernel(Y, P, stride_y, N, BLOCK_N: tl.constexpr):
+        """Y[r, :] = bf16(fp32(Y[r, :]) * fp32(P[r])) in place."""
+        r = tl.program_id(0).to(tl.int64)
+        p = tl.load(P + r).to(tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            y = tl.load(Y + r * stride_y + cols, mask=mask).to(tl.float32)
+            tl.store(Y + r * stride_y + cols, (y * p).to(Y.dtype.element_ty), mask=mask)
+
+    HAVE_TRITON = True
+except ImportError:
+    HAVE_TRITON = False
+
+
+def _scale_rows_(y: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+    """y * probs[:, None] computed in fp32 and rounded once (the same bits as
+    (y.float() * probs.float()[:, None]).to(y.dtype)), in place, one kernel instead of three."""
+    if not HAVE_TRITON or y.stride(-1) != 1 or y.shape[0] == 0:
+        return (y.float() * probs.float().unsqueeze(-1)).to(y.dtype)
+    N = y.shape[-1]
+    _row_scale_kernel[(y.shape[0],)](y, probs.contiguous(), y.stride(0), N,
+                                     BLOCK_N=min(triton.next_power_of_2(N), 1024))
+    return y
 _WARNED = False
 
 
@@ -107,7 +137,7 @@ class QuackGroupedExpertsFunction(torch.autograd.Function):
         W1, W2 = _grouped_view(w1, E), _grouped_view(w2, E)  # [E, F, K], [E, K, F]
         pre, a = gemm_act(x, W1.mT, activation="relu_sq", cu_seqlens_m=cu, store_preact=True, tuned=TUNED)
         yu = gemm(a, W2.mT, cu_seqlens_m=cu, tuned=TUNED)
-        y = (yu.float() * probs.float().unsqueeze(-1)).to(x.dtype)
+        y = _scale_rows_(yu, probs)
         ctx.save_for_backward(x, probs, cu, pre)
         ctx.w, ctx.E = (w1, w2), E
         return y
@@ -140,7 +170,7 @@ class QuackExpertsFunction(torch.autograd.Function):
         W2 = _stack(w2s)  # [E, K, F]
         pre, a = gemm_act(x, W1.mT, activation="relu_sq", cu_seqlens_m=cu, store_preact=True, tuned=TUNED)
         yu = gemm(a, W2.mT, cu_seqlens_m=cu, tuned=TUNED)  # [M, K]
-        y = (yu.float() * probs.float().unsqueeze(-1)).to(x.dtype)
+        y = _scale_rows_(yu, probs)
         ctx.save_for_backward(x, probs, cu, pre)
         ctx.w1s, ctx.w2s = w1s, w2s
         return y
@@ -222,7 +252,9 @@ def quack_experts_forward(mlp, hidden, tokens_per_expert, probs):
     x = hidden.reshape(-1, shape[-1])
     if not x.is_contiguous():
         x = x.contiguous()
-    cu = cu_seqlens_from_counts(tokens_per_expert, E, x.device)
+    cu = getattr(tokens_per_expert, "_dragon_cu_seqlens", None)  # from the index chunk sort (one kernel)
+    if cu is None or cu.numel() != E + 1:
+        cu = cu_seqlens_from_counts(tokens_per_expert, E, x.device)
     if getattr(fc1, "single_grouped_weight", False):
         y = QuackGroupedExpertsFunction.apply(x, probs.reshape(-1), cu, E, fc1.weight, fc2.weight)
     else:

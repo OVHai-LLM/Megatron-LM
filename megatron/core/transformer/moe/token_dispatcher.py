@@ -789,12 +789,14 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 # (megatron/core/dragon/moe_chunk_sort.py).
                 from megatron.core.dragon.moe_chunk_sort import chunk_sort_index, permute_rows
 
-                self._chunk_sort = chunk_sort_index(
+                idx, inv, cu = chunk_sort_index(
                     self.num_global_tokens_per_local_expert.ravel(),
                     self.sort_input_by_local_experts,
                     global_input_tokens.shape[0],
+                    num_groups=self.num_local_experts,
                 )
-                idx, inv = self._chunk_sort
+                self._chunk_sort = (idx, inv)
+                self._expert_cu_seqlens = cu  # handed to the Quack experts with tokens_per_expert
                 global_input_tokens = permute_rows(global_input_tokens, idx, inv)
                 global_probs = permute_rows(global_probs, idx, inv)
             else:
@@ -810,6 +812,12 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             "before_finish", self.tokens_per_expert
         )
         self.tokens_per_expert = None
+        cu = getattr(self, "_expert_cu_seqlens", None)
+        if cu is not None:
+            # Dragon: device cu_seqlens of the expert segments (megatron/core/dragon/quack_experts.py)
+            self._expert_cu_seqlens = None
+            if isinstance(tokens_per_expert, torch.Tensor):
+                tokens_per_expert._dragon_cu_seqlens = cu
         return global_input_tokens, tokens_per_expert, global_probs
 
     def combine_preprocess(self, hidden_states):

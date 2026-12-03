@@ -578,7 +578,6 @@ class FastMamba3(MegatronModule):
         per_head = zxdtAtrap.view(*zxdtAtrap.shape[:-1], self.nheads_local_tp, 2*self.headdim+3)
         # z, x: (B, L, H, p) contiguous; dt, A, trap: (B, H, L) (the layout of the kernel's ADT / DT / Trap)
         z, x, dt, A, trap = _SplitZXDtATrap.apply(per_head, self.headdim)
-        dt = dt.to(torch.float32)
 
         nbc = self.ngroups*self.mimo_dim*self.d_state
         B, C, angle = _SplitLastDim.apply(BCangle, (nbc, nbc, BCangle.shape[-1] - 2 * nbc))
@@ -586,10 +585,17 @@ class FastMamba3(MegatronModule):
         C = rearrange(C, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
         nvtx_range_pop(suffix="M3_input_proj")
 
-        _A = -F.softplus(A.to(torch.float32)) # (B, N, L)
-        _A = torch.clamp(_A, max=-self.A_floor)
-        dt = F.softplus(dt + self.dt_bias[:, None]) # (B, N, L)
-        ADT = _A * dt
+        from megatron.core.dragon.mamba3_adt import FUSED_ADT, HAVE_TRITON as _HAVE_ADT, fused_adt
+
+        if FUSED_ADT and _HAVE_ADT and A.is_cuda:
+            # one kernel fwd / bwd instead of ~8 / ~12 (megatron/core/dragon/mamba3_adt.py)
+            ADT, dt = fused_adt(A, dt, self.dt_bias, self.A_floor)  # (B, N, L) fp32
+        else:
+            dt = dt.to(torch.float32)
+            _A = -F.softplus(A.to(torch.float32)) # (B, N, L)
+            _A = torch.clamp(_A, max=-self.A_floor)
+            dt = F.softplus(dt + self.dt_bias[:, None]) # (B, N, L)
+            ADT = _A * dt
 
         nvtx_range_push(suffix="M3_mimo_BC_norm")
         B = self.B_norm(B)
@@ -628,6 +634,10 @@ class FastMamba3(MegatronModule):
 
         _check_mamba3_sm100_path(C, B, x, self.out_proj_mimo, z, self.D, angle, self.chunk_size,
                                  self.rotary_dim_divisor, x.dtype, cu_seqlens)
+        from megatron.core.dragon.mamba3_adt import params_to_f32
+
+        C_bias32, B_bias32, mimo_x32, mimo_z32, mimo_out32, D32 = params_to_f32(
+            self.C_bias, self.B_bias, self.in_proj_mimo_x, self.in_proj_mimo_z, self.out_proj_mimo, self.D)
         y = mamba3_mimo(
             Q=_canon_strides(C),
             K=_canon_strides(B),
@@ -635,13 +645,13 @@ class FastMamba3(MegatronModule):
             ADT=_canon_strides(ADT.to(torch.float32)),
             DT=_canon_strides(dt.to(torch.float32)),
             Trap=_canon_strides(trap),
-            Q_bias=self.C_bias.to(torch.float32),
-            K_bias=self.B_bias.to(torch.float32),
-            MIMO_V=self.in_proj_mimo_x.to(torch.float32),
-            MIMO_Z=self.in_proj_mimo_z.to(torch.float32),
-            MIMO_Out=self.out_proj_mimo.to(torch.float32),
+            Q_bias=C_bias32,
+            K_bias=B_bias32,
+            MIMO_V=mimo_x32,
+            MIMO_Z=mimo_z32,
+            MIMO_Out=mimo_out32,
             Angles=angle,
-            D=self.D.to(torch.float32).contiguous(),
+            D=D32.contiguous(),
             Z=_canon_strides(z),
             chunk_size=self.chunk_size,
             rotary_dim_divisor=self.rotary_dim_divisor,
