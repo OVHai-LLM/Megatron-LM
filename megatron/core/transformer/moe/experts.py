@@ -955,8 +955,9 @@ class TEGroupedMLP(MegatronModule):
 
             reason = _qe.quack_experts_supported(self) if _qe.QUACK_EXPERTS else "off"
             self._quack_experts = not reason
-            if _qe.QUACK_EXPERTS and reason:
-                logger.warning(f"DRAGON_QUACK_EXPERTS=1 ignored: {reason}")
+            if _qe.QUACK_EXPERTS and reason and not _qe._WARNED:
+                _qe._WARNED = True
+                logger.warning(f"Quack experts (DRAGON_QUACK_EXPERTS) not used, TE path instead: {reason}")
         if (
             self._quack_experts
             and output_buffer is None

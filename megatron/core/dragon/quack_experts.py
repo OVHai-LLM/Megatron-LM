@@ -1,4 +1,4 @@
-"""Dragon routed experts on Quack varlen-M grouped GEMMs (SonicMoE-style), DRAGON_QUACK_EXPERTS=1.
+"""Dragon routed experts on Quack varlen-M grouped GEMMs (SonicMoE-style), on by default (DRAGON_QUACK_EXPERTS=0: TE path).
 
 Replaces the TE grouped-tensor path of TEGroupedMLP for Dragon's experts (squared ReLU weighted by the router
 probabilities, no bias, no GLU, bf16, TP 1). Same parameters (linear_fc1.weight{i} [F, K], linear_fc2.weight{i}
@@ -23,12 +23,13 @@ from typing import List
 
 import torch
 
-QUACK_EXPERTS = os.environ.get("DRAGON_QUACK_EXPERTS", "0") == "1"
+QUACK_EXPERTS = os.environ.get("DRAGON_QUACK_EXPERTS", "1") == "1"
 # Quack's autotuner keys on the exact tensor shapes: the routed token count changes every microbatch, so tuned
 # calls would re-tune (and compile dozens of configs) on every call. Use the heuristic configs.
 TUNED = False
 
 _DUMMY = {}
+_WARNED = False
 
 
 def _dummy_grad(p: torch.Tensor) -> torch.Tensor:
@@ -124,6 +125,10 @@ def quack_experts_supported(mlp) -> str:
     """'' if TEGroupedMLP `mlp` can run on the Quack path, else the reason."""
     from megatron.core.activations import squared_relu
 
+    try:
+        import quack.gemm_interface  # noqa: F401
+    except ImportError:
+        return "quack not installed"
     c = mlp.config
     if c.fp8 or c.fp4:
         return "fp8/fp4"

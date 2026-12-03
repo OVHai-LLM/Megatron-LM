@@ -30,7 +30,8 @@ This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core
 | Parallelism | `--tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall` | Best of the EP sweep at 1 node (EP = GPUs per node; scale EP with the nodes) |
 | MoE kernels | `--moe-grouped-gemm --moe-permute-fusion --moe-router-fusion` | Fused routing / permutation |
 | Shared expert | `--moe-shared-expert-overlap` | Dragon latent MoE: shared FC1 runs under the dispatch, FC2 under the combine (1-4%) |
-| MoE grouped GEMM | `--moe-use-grouped-tensor` | TE's native grouped GEMM (one cuBLASLt kernel, CUDA split sizes) instead of a loop of per-expert GEMMs (the expert wgrad was 128 tiny GEMMs per layer and microbatch): **-8.6% step time** at 32k, +1 GB, same losses |
+| MoE experts | `DRAGON_QUACK_EXPERTS=1` (default) | Routed experts on Quack varlen grouped GEMMs (SonicMoE-style, see below): **-9% step (bench), -15% on real data, -22 GB** vs the TE grouped tensor |
+| MoE grouped GEMM | `--moe-use-grouped-tensor` | TE's native grouped GEMM (one cuBLASLt kernel, CUDA split sizes) instead of a loop of per-expert GEMMs (the expert wgrad was 128 tiny GEMMs per layer and microbatch): **-8.6% step time** at 32k, +1 GB, same losses. Only used with `DRAGON_QUACK_EXPERTS=0` (and the fp8 / fallback cases) |
 | Python GC | `--manual-gc --manual-gc-interval 100` | Python's automatic GC paused the training loop at random steps (7-8.7 s steps instead of ~5 s): **-9% mean step time** on top of the grouped GEMM |
 | Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12 |
 | Attention | `--dragon-core-attention fa4` | FlashAttention-4 core attention |
@@ -48,7 +49,12 @@ the last 20 of 25 steps; TFLOP/s counted per document with `seqlen_squared_sum`,
 | Before (block-8 recompute, per-expert GEMMs, automatic GC) | 5.91 s | 277 | 11.1% |
 | + `--moe-use-grouped-tensor` | 5.41 s (-8.6%) | 300 | 12.0% |
 | + `--manual-gc --manual-gc-interval 100` | 5.05 s (-15%) | 319 | 12.8% |
-| + no recompute (<= 32k) | **4.74 s (-20%)** | **340** | **13.6%** |
+| + no recompute (<= 32k) | 4.74 s (-20%) | 340 | 13.6% |
+| + deferred grad checks, fused geodesic (TE experts, other node) | 4.66 s (-21%) | 346 | 13.8% |
+| + Quack experts (`DRAGON_QUACK_EXPERTS=1`, same node as the line above) | **4.24 s (-28%, x1.39)** | **380** | **15.2%** |
+
+Throughput: GBS 16 x 32k = 524k tokens per step on 4 GPUs, i.e. 22.2k tokens/s/GPU before, **30.9k tokens/s/GPU**
+now (bench), 30.4k tokens/s/GPU on real SFT packs (4.32 s per step; 25.9k with the TE experts, 5.06 s).
 
 Also in this branch: the DDP NaN / Inf grad checks (`--check-for-nan-in-loss-and-grad`, on by default) are validated
 once per step in `finish_grad_sync` instead of with two host syncs per gradient bucket during the last backward
@@ -93,7 +99,7 @@ inference uses:
 | `DRAGON_PAD_LINEAR_IN` | `1` | Attention `linear_in` padded 907 -> 912 rows per super head, so cuBLAS picks the sm100 GEMMs. `0` = TE's Linear |
 | `DRAGON_FUSED_QSCALE` | `1` | Scalable-softmax query scaling in one bf16 pass, no fp32 intermediate |
 | `M3_BWD_SS` / `M3_FWD_SEG` | `auto` | `1` / `0` force the Split Sequence backward / segment forward on or off |
-| `DRAGON_QUACK_EXPERTS` | `0` | `1` (recommended) = routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py): no 256-token padding per expert, relu² + router-prob scaling in the GEMM epilogues, d(prob) in the dgrad epilogue, one varlen-K GEMM per weight gradient accumulated into main_grad. 32k: -8.6% step (bench), -14.5% on real data, -22 GB peak memory, same losses |
+| `DRAGON_QUACK_EXPERTS` | `1` | Routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py): no 256-token padding per expert, relu² + router-prob scaling in the GEMM epilogues, d(prob) in the dgrad epilogue, one varlen-K GEMM per weight gradient accumulated into main_grad. 32k: -9% step (bench), -15% on real data, -22 GB peak memory, same losses. Falls back to TE (one warning) for fp8/fp4, expert TP, other activations, bias, offloading / moe_act recompute. `0` = TE grouped tensor path |
 | `DRAGON_GEODESIC_TRITON` | `1` | Fused geodesic residual update: vLLM's forward kernel (bitwise the same as inference) + a fused backward; fwd+bwd 283 vs 418 us per call, -0.9% step at 32k. `0` = torch.compile'd eager formula |
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower
@@ -108,9 +114,9 @@ checkpoint, 40 iterations, losses equal to 1e-4 at every iteration):
 
 | Arm | Bench step | Real-data step | TFLOP/s/GPU (real) | Peak memory |
 |---|---|---|---|---|
-| TE grouped tensor (default) | 4.53 s | 5.12 s | 316 | 161 GB |
-| `DRAGON_QUACK_EXPERTS=1` | 4.14 s | 4.38 s | 370 | 138 GB |
-| `--use-precision-aware-optimizer` | 4.62 s (other node, ref 4.71-4.78) | 4.85 s | 334 | |
+| TE grouped tensor (`DRAGON_QUACK_EXPERTS=0`) | 4.66 s | 5.06 s | 318 | 161 GB |
+| `DRAGON_QUACK_EXPERTS=1` (default) | 4.24 s | 4.32 s | 373 | 138 GB |
+| `--use-precision-aware-optimizer` | 4.62 s (other node, ref 4.71-4.78) | 4.81 s | 335 | |
 
 The precision-aware optimizer changes the layout of the saved optimizer state: check that existing checkpoints
 resume before switching a running training. Measured and not useful here: HybridEP (+2.5%) and DeepEP (+58%)
