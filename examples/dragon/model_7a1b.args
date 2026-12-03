@@ -1,0 +1,54 @@
+# dragon-7A1B architecture (from the pretraining checkpoint mg_iter_0759570 common.pt, 2026-11-21)
+# 2026-11-22: + --apply-layernorm-1p --norm-epsilon 1e-06 (saved as apply_layernorm_1p/norm_epsilon, dropped by the old ckpt_to_args.py: lm loss 9.76 -> 1.17)
+--disable-bias-linear
+--no-align-param-gather
+--attention-dropout 0.0
+--bf16
+--no-create-attention-mask-in-dataloader
+--dataloader-type single
+--use-mcore-models
+--ffn-hidden-size 3840
+--gate-attn
+--gate-gdn
+--hidden-dropout 0.0
+--hidden-size 1536
+--init-method-embedding-std 0.01
+--init-method-output-std 0.01
+--init-method-std 0.01
+--intra-doc-masking
+--is-dragon-model
+--is-hybrid-model
+--kv-channels 128
+--layers-mixer-config MMMMVMMMMVMMMMVMMMMVMMMMVMMMMVMMMMVM
+--mamba-num-groups 1
+--no-mixer-gn
+--moe-ffn-hidden-size 768
+--moe-routed-input-dim 384
+--moe-router-dtype fp32
+--moe-router-enable-expert-bias
+--moe-router-load-balancing-type seq_aux_loss
+--moe-router-pre-softmax
+--moe-router-score-function sigmoid
+--moe-router-topk 6
+--moe-router-topk-scaling-factor 2.45
+--moe-shared-expert-intermediate-size 1536
+--muon-tp-mode blockwise
+--normalization RMSNorm
+--apply-layernorm-1p
+--norm-epsilon 1e-06
+--normalize-embeddings
+--num-attention-heads 48
+--num-experts 256
+--num-layers 36
+--num-signal-heads 36
+--position-embedding-type none
+--scalable-softmax
+--softcap-attn 150.0
+--squared-relu
+--token-shift
+--training-sequence-length 65536
+--untie-embeddings-and-output-weights
+--use-fused-weighted-squared-relu
+--use-geodesic-norm
+--use-te-activation-func
+--vocab-size 151936

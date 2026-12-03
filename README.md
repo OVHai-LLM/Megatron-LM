@@ -149,28 +149,29 @@ with the shared-expert overlap, and Mamba-3 layers are not capturable (host-plan
 why: GPU idle time is launch overhead of the MoE expert path (~25%), the optimizer (~15%) and the backward thread,
 Mamba only ~9% and attention ~1%.
 
-### Example (1 node, 4 GPUs)
+### SFT script (dragon-7A1B, GB300)
+
+[`examples/dragon/sft_7a1b_gb300.sbatch`](examples/dragon/sft_7a1b_gb300.sbatch) finetunes dragon-7A1B with all the
+settings above (architecture flags in [`examples/dragon/model_7a1b.args`](examples/dragon/model_7a1b.args)): EP = GPUs
+per node with the all-to-all dispatcher, Quack experts on the single grouped expert weight, no recompute up to 64k,
+FA4, chunked LCE, manual GC, NUMA binding, CompleteP learning rates (pretraining LRs x `LR_FACTOR`).
 
 ```bash
-export M3_SM100=1 M3_BWD_V2=1 DRAGON_REQUIRE_FAST_KERNELS=1
-torchrun --numa-binding=node --nnodes 1 --nproc_per_node 4 pretrain_dragon.py \
-  $MODEL_ARGS \
-  --tensor-model-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 \
-  --moe-token-dispatcher-type alltoall --moe-grouped-gemm --moe-permute-fusion --moe-router-fusion \
-  --moe-shared-expert-overlap --moe-use-grouped-tensor \
-  --manual-gc --manual-gc-interval 100 \
-  --recompute-granularity full --recompute-method block --recompute-num-layers 8 \
-  --dragon-core-attention fa4 --quack-chunked-lce \
-  --mamba3-state-q16 --mamba3-state-q16-chunk 256 \
-  --scalable-softmax-max-pos -1 \
-  --bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather \
-  --seq-length 65536 --max-position-embeddings 65536 --micro-batch-size 1 --global-batch-size 16 \
-  $DATA_ARGS $OPTIMIZER_ARGS $CHECKPOINT_ARGS
+export SQSH=/path/to/pytorch-26.10-py3.sqsh VENV=/path/to/venv-26.10-v020 \
+       MAMBA=/path/to/mamba (branch sm100-gb300) M3_BUILD=/path/to/mamba3-cuda-build \
+       SFT_TOKENIZER=/path/to/tokenizer LOAD_FROM=/path/to/dragon-7A1B-base SFT_DATA=/path/to/packed_sft.jsonl \
+       RUNS=/path/to/runs
+sbatch --partition=<partition> --output=<log> --export=ALL,SEQ_LEN=32768,GBS=16,SFT_ITERS=1000 \
+       examples/dragon/sft_7a1b_gb300.sbatch
 ```
 
-`$MODEL_ARGS` is the architecture of the checkpoint (layers, mixer pattern, heads, MoE sizes).
-On 1 node at GBS 16 x 64k this ran at about 9.5 s per step before the grouped GEMM and manual GC. At 32k
-(`--seq-length 32768`), drop the three `--recompute-*` flags.
+The script resumes from `$RUNS/$EXP_NAME` when it holds a checkpoint, else it finetunes `$LOAD_FROM`. Options (env):
+`SEQ_LEN`, `GBS`, `SFT_ITERS`, `WARMUP_ITERS`, `LR_FACTOR`, `SAVE_INTERVAL`, `NO_SAVE=1`, `BENCH=1` (random init,
+timing), `EP` (scale with the nodes, `sbatch --nodes=N`), `RECOMPUTE` (`none` up to 64k, `block` above),
+`GROUPED_WEIGHT` (1), `ASYNC_SAVE=1` with `NVRX=<nvidia-resiliency-ext dir>` (worth it at 32k only, see Checkpoints),
+`EXTRA_ARGS`, `CONTAINER_MOUNTS`.
+For RL logprobs matching vLLM, add `EXTRA_ARGS="--mamba3-state-q16 --mamba3-state-q16-chunk 256
+--scalable-softmax-max-pos -1 --lce-fp32-logits --moe-enable-routing-replay"` (see above).
 
 ## About
 
