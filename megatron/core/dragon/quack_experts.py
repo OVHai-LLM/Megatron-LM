@@ -78,6 +78,58 @@ def _accumulate_wgrad(params: List[torch.Tensor], grad: torch.Tensor, A: torch.T
     return [gi.to(p.dtype) for gi, p in zip(g.unbind(0), params)]
 
 
+def _grouped_view(p: torch.Tensor, E: int) -> torch.Tensor:
+    """[E, out, in] plain-tensor view of a TE single grouped weight (GroupedTensor parameter)."""
+    data = p.rowwise_data
+    return data.view(E, -1, p.shape[-1])
+
+
+def _accumulate_wgrad_grouped(p: torch.Tensor, A: torch.Tensor, B: torch.Tensor, cu, E: int):
+    """Weight gradient of a single grouped weight: one varlen-K GEMM into its main_grad."""
+    from quack.gemm_interface import gemm, gemm_add_inplace
+
+    if getattr(p, "main_grad", None) is not None:
+        gemm_add_inplace(A, B, p.main_grad.view(E, -1, p.shape[-1]), cu_seqlens_k=cu, tuned=TUNED)
+        p.grad_added_to_main_grad = True
+        return _dummy_grad(p)
+    g = gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
+    return g.to(p.dtype).view(p.shape)
+
+
+class QuackGroupedExpertsFunction(torch.autograd.Function):
+    """QuackExpertsFunction for single grouped weights (--moe-single-grouped-weight): no per-call weight stacks,
+    one main_grad per matrix."""
+
+    @staticmethod
+    def forward(ctx, x, probs, cu, E: int, w1, w2):
+        from quack.gemm_interface import gemm, gemm_act
+
+        W1, W2 = _grouped_view(w1, E), _grouped_view(w2, E)  # [E, F, K], [E, K, F]
+        pre, a = gemm_act(x, W1.mT, activation="relu_sq", cu_seqlens_m=cu, store_preact=True, tuned=TUNED)
+        yu = gemm(a, W2.mT, cu_seqlens_m=cu, tuned=TUNED)
+        y = (yu.float() * probs.float().unsqueeze(-1)).to(x.dtype)
+        ctx.save_for_backward(x, probs, cu, pre)
+        ctx.w, ctx.E = (w1, w2), E
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        from quack.gemm_interface import gemm, gemm_dact
+
+        x, probs, cu, pre = ctx.saved_tensors
+        (w1, w2), E = ctx.w, ctx.E
+        dy = dy.contiguous()
+        W1, W2 = _grouped_view(w1, E), _grouped_view(w2, E)
+        p32 = probs.float().contiguous()
+        dpre, h, dp = gemm_dact(dy, W2, pre, activation="relu_sq", colvec_scale=p32, colvec_reduce=True,
+                                cu_seqlens_m=cu, tuned=TUNED)
+        g2 = _accumulate_wgrad_grouped(w2, dy.mT, h, cu, E)
+        g1 = _accumulate_wgrad_grouped(w1, dpre.mT, x, cu, E)
+        dx = gemm(dpre, W1, cu_seqlens_m=cu, tuned=TUNED)
+        ctx.w = None
+        return (dx, dp.to(probs.dtype), None, None, g1, g2)
+
+
 class QuackExpertsFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, probs, cu, n_fc1: int, *weights):
@@ -146,8 +198,12 @@ def quack_experts_supported(mlp) -> str:
         return "offloading / moe_act recompute"
     if getattr(mlp.linear_fc1, "delay_wgrad_compute", False):
         return "delayed wgrad"
-    if not hasattr(mlp.linear_fc1, "weight0"):
-        return "single grouped weight"
+    if getattr(mlp.linear_fc1, "single_grouped_weight", False):
+        if not all(hasattr(m.weight, "rowwise_data") and m.weight.quantizer is None
+                   for m in (mlp.linear_fc1, mlp.linear_fc2)):
+            return "quantized single grouped weight"
+    elif not hasattr(mlp.linear_fc1, "weight0"):
+        return "no per-expert weights"
     return ""
 
 
@@ -162,12 +218,15 @@ def quack_experts_forward(mlp, hidden, tokens_per_expert, probs):
     _run_forward_pre_hooks(fc1)
     _run_forward_pre_hooks(fc2)
     E = mlp.num_local_experts
-    w1s = [getattr(fc1, f"weight{i}") for i in range(E)]
-    w2s = [getattr(fc2, f"weight{i}") for i in range(E)]
     shape = hidden.shape
     x = hidden.reshape(-1, shape[-1])
     if not x.is_contiguous():
         x = x.contiguous()
     cu = cu_seqlens_from_counts(tokens_per_expert, E, x.device)
-    y = QuackExpertsFunction.apply(x, probs.reshape(-1), cu, E, *w1s, *w2s)
+    if getattr(fc1, "single_grouped_weight", False):
+        y = QuackGroupedExpertsFunction.apply(x, probs.reshape(-1), cu, E, fc1.weight, fc2.weight)
+    else:
+        w1s = [getattr(fc1, f"weight{i}") for i in range(E)]
+        w2s = [getattr(fc2, f"weight{i}") for i in range(E)]
+        y = QuackExpertsFunction.apply(x, probs.reshape(-1), cu, E, *w1s, *w2s)
     return y.view(*shape[:-1], y.shape[-1])

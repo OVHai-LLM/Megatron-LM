@@ -344,7 +344,10 @@ def _get_param_groups_uscaling(
                     else:
                         size_mult = parallel_state.get_expert_tensor_parallel_world_size()
 
-                if isinstance(mod, te.pytorch.GroupedLinear):
+                # single grouped expert weight (--moe-single-grouped-weight): one "weight" parameter
+                if isinstance(mod, te.pytorch.GroupedLinear) and not getattr(
+                    mod, "single_grouped_weight", False
+                ):
                     is_grouped = True
                     num_weights = mod.num_gemms
                 else:
@@ -370,7 +373,7 @@ def _get_param_groups_uscaling(
                         _lr_mult = lr_mult_scalar
                         _wd_mult = 0.
                     else: # hidden matrix weight
-                        fan_in = size_mult * weight.shape[1]
+                        fan_in = size_mult * weight.shape[-1]
                         _lr_mult = 1 / math.sqrt(fan_in)
                         _wd_mult = 1.
                     _wd_mult = _wd_mult / (base_lr * _lr_mult) # truly decoupled weight decay
@@ -504,7 +507,10 @@ def _get_param_groups_completedp(
             if isinstance(mod, _TE_LINEAR_TYPES):
                 assert hasattr(mod, "row_parallel")
 
-                if isinstance(mod, te.pytorch.GroupedLinear):
+                # single grouped expert weight (--moe-single-grouped-weight): one "weight" parameter
+                if isinstance(mod, te.pytorch.GroupedLinear) and not getattr(
+                    mod, "single_grouped_weight", False
+                ):
                     is_grouped = True
                     num_weights = mod.num_gemms
                 else:

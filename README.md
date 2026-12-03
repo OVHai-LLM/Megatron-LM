@@ -51,10 +51,13 @@ the last 20 of 25 steps; TFLOP/s counted per document with `seqlen_squared_sum`,
 | + `--manual-gc --manual-gc-interval 100` | 5.05 s (-15%) | 319 | 12.8% |
 | + no recompute (<= 32k) | 4.74 s (-20%) | 340 | 13.6% |
 | + deferred grad checks, fused geodesic (TE experts, other node) | 4.66 s (-21%) | 346 | 13.8% |
-| + Quack experts (`DRAGON_QUACK_EXPERTS=1`, same node as the line above) | **4.24 s (-28%, x1.39)** | **380** | **15.2%** |
+| + Quack experts (`DRAGON_QUACK_EXPERTS=1`, same node as the line above) | 4.24 s (-28%) | 380 | 15.2% |
+| + multi-tensor optimizer copies, index-based MoE chunk sort (other node, ref 4.53 s) | 4.35 s | 371 | 14.8% |
+| + `--moe-single-grouped-weight` (`NVTE_GROUPED_LINEAR_SINGLE_PARAM=1`, same node as the line above) | **4.06 s (-31%, x1.46)** | **399** | **16.0%** |
 
-Throughput: GBS 16 x 32k = 524k tokens per step on 4 GPUs, i.e. 22.2k tokens/s/GPU before, **30.9k tokens/s/GPU**
-now (bench), 30.4k tokens/s/GPU on real SFT packs (4.32 s per step; 25.9k with the TE experts, 5.06 s).
+Throughput: GBS 16 x 32k = 524k tokens per step on 4 GPUs, i.e. 22.2k tokens/s/GPU before, **32.3k tokens/s/GPU**
+now (bench), **33.3k tokens/s/GPU** on real SFT packs (3.93 s per step, 409 TFLOP/s/GPU, 16.4% MFU; 25.9k with the TE
+experts, 5.06 s).
 
 Also in this branch: the DDP NaN / Inf grad checks (`--check-for-nan-in-loss-and-grad`, on by default) are validated
 once per step in `finish_grad_sync` instead of with two host syncs per gradient bucket during the last backward
@@ -100,6 +103,9 @@ inference uses:
 | `DRAGON_FUSED_QSCALE` | `1` | Scalable-softmax query scaling in one bf16 pass, no fp32 intermediate |
 | `M3_BWD_SS` / `M3_FWD_SEG` | `auto` | `1` / `0` force the Split Sequence backward / segment forward on or off |
 | `DRAGON_QUACK_EXPERTS` | `1` | Routed experts on Quack varlen grouped GEMMs (megatron/core/dragon/quack_experts.py): no 256-token padding per expert, relu² + router-prob scaling in the GEMM epilogues, d(prob) in the dgrad epilogue, one varlen-K GEMM per weight gradient accumulated into main_grad. 32k: -9% step (bench), -15% on real data, -22 GB peak memory, same losses. Falls back to TE (one warning) for fp8/fp4, expert TP, other activations, bias, offloading / moe_act recompute. `0` = TE grouped tensor path |
+| `DRAGON_OPT_FOREACH` | `1` | Distributed optimizer: bf16 -> fp32 main-grad and fp32 -> bf16 param copies as multi-tensor copies (~100 shards per kernel) instead of one kernel per parameter shard (thousands with 64 local experts): copies 83 -> 13 ms per step, bitwise the same. `0` = per-parameter loops |
+| `DRAGON_MOE_IDX_SORT` | `1` | All-to-all dispatcher: the sort / unsort of the received chunks by local expert as one row permutation per layer and microbatch (megatron/core/dragon/moe_chunk_sort.py) instead of TE's sort_chunks_by_index rebuilding its row map 4 times; 741 -> 502 us per layer, bitwise the same. `0` = TE fused sort |
+| `NVTE_GROUPED_LINEAR_SINGLE_PARAM` | unset | `1` with `--moe-single-grouped-weight`: one [E, F, K] parameter per expert matrix instead of 64 (TE GroupedTensor; Quack experts use it directly, no per-call weight stacks). Optimizer step 141 -> 22-48 ms, **-6.7% step (bench), -11% on real data**, same losses. Model checkpoints keep the per-expert keys; validate the resume of an existing run before switching |
 | `DRAGON_GEODESIC_TRITON` | `1` | Fused geodesic residual update: vLLM's forward kernel (bitwise the same as inference) + a fused backward; fwd+bwd 283 vs 418 us per call, -0.9% step at 32k. `0` = torch.compile'd eager formula |
 
 **Not recommended** (measured on GB300): `--overlap-moe-expert-parallel-comm` (EP A2A overlap schedule, slower

@@ -5,6 +5,7 @@
 import gc
 import itertools
 import logging
+import os
 import re
 from collections import ChainMap, defaultdict
 from dataclasses import replace
@@ -80,6 +81,10 @@ from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
 
 logger = getLogger(__name__)
+
+# Dragon: multi-tensor main-grad / main-param copies in the distributed optimizer (DRAGON_OPT_FOREACH=0: the
+# per-parameter loops).
+_FOREACH_COPIES = os.environ.get("DRAGON_OPT_FOREACH", "1") == "1"
 
 _FQN_SAFE_DTYPE_KEY_VERSION = 3.1
 
@@ -2982,6 +2987,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
             copy_group_grads(self.model_float16_groups, self.shard_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
+        elif _FOREACH_COPIES:
+            self._foreach_copy_model_grads_to_main_grads()
+            copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
         else:
             copy_group_grads(self.model_float16_groups, self.shard_fp32_from_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
@@ -3073,8 +3081,80 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         shard_model_param.data.copy_(shard_main_param)
 
         # Copy shard groups to model groups.
+        if _FOREACH_COPIES:
+            self._foreach_copy_main_params_to_model_params()
+            return
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
+
+    def _foreach_copy_plan(self, name, build):
+        """(dst, src) tensor lists built once by `build` and reused while the DDP buffers stay the
+        same (checked on the buffers' storage pointers)."""
+        key = tuple(
+            (b.grad_data.data_ptr(), b.param_data.data_ptr() if b.param_data is not None else 0)
+            for b in self.buffers
+        )
+        plans = self.__dict__.setdefault("_foreach_plans", {})
+        plan = plans.get(name)
+        if plan is None or plan[0] != key:
+            plan = plans[name] = (key, *build())
+        return plan[1:]
+
+    def _foreach_copy_model_grads_to_main_grads(self):
+        """Dragon: the bf16 -> fp32 main-grad copies of _copy_model_grads_to_main_grads as one fp32
+        allocation and one multi-tensor copy (~100 shards per kernel) instead of one .float() kernel
+        per parameter (thousands with 64 local experts x 2 weights x 36 layers)."""
+
+        def build():
+            params, srcs = [], []
+            for model_group, shard_main_group in zip(
+                self.model_float16_groups, self.shard_fp32_from_float16_groups
+            ):
+                for model_param, shard_main_param in zip(model_group, shard_main_group):
+                    param_range = self._get_model_param_range_map(model_param)["param"]
+                    assert param_range.size == shard_main_param.nelement()
+                    params.append(shard_main_param)
+                    srcs.append(model_param.main_grad.view(-1)[param_range.start : param_range.end])
+            return params, srcs, [t.numel() for t in srcs]
+
+        params, srcs, sizes = self._foreach_copy_plan("grads", build)
+        if not params:
+            return
+        flat = torch.empty(sum(sizes), dtype=torch.float32, device=srcs[0].device)
+        dsts = flat.split(sizes)
+        torch._foreach_copy_(dsts, srcs)
+        for p, g in zip(params, dsts):
+            p.grad = g
+
+    def _foreach_copy_main_params_to_model_params(self):
+        """Dragon: the fp32 -> model-dtype copies of _copy_main_params_to_model_params as multi-tensor
+        copies (cached shard views into the DDP param buffers)."""
+
+        def build():
+            dsts, srcs = [], []
+            for shard_main_groups, model_groups in (
+                (self.shard_fp32_from_float16_groups, self.model_float16_groups),
+                (self.shard_fp32_groups, self.model_fp32_groups),
+            ):
+                for shard_main_group, model_group in zip(shard_main_groups, model_groups):
+                    for shard_main_param, model_param in zip(shard_main_group, model_group):
+                        if self._is_distopt_quantized_param(model_param) or is_nvfp4tensor(
+                            model_param
+                        ):
+                            continue  # quantized in _copy_main_params_to_model_params
+                        world_range = self._get_model_param_range_map(model_param)[
+                            "gbuf_world_in_bucket"
+                        ]
+                        assert world_range.size == shard_main_param.nelement()
+                        gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
+                        buf = self.buffers[gbuf_index].buckets[bucket_id].param_data
+                        dsts.append(buf.view(-1)[world_range.start : world_range.end])
+                        srcs.append(shard_main_param)
+            return dsts, srcs
+
+        dsts, srcs = self._foreach_copy_plan("params", build)
+        if dsts:
+            torch._foreach_copy_(dsts, srcs)
 
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:

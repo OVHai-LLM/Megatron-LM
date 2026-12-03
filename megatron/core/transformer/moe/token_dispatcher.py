@@ -784,6 +784,19 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                     .contiguous()
                     .flatten(start_dim=0, end_dim=2)
                 )
+            elif self._idx_sort():
+                # Dragon: one row permutation per layer and microbatch, reused by the unsort and the backwards
+                # (megatron/core/dragon/moe_chunk_sort.py).
+                from megatron.core.dragon.moe_chunk_sort import chunk_sort_index, permute_rows
+
+                self._chunk_sort = chunk_sort_index(
+                    self.num_global_tokens_per_local_expert.ravel(),
+                    self.sort_input_by_local_experts,
+                    global_input_tokens.shape[0],
+                )
+                idx, inv = self._chunk_sort
+                global_input_tokens = permute_rows(global_input_tokens, idx, inv)
+                global_probs = permute_rows(global_probs, idx, inv)
             else:
                 global_input_tokens, global_probs = sort_chunks_by_idxs(
                     global_input_tokens,
@@ -819,6 +832,12 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                     .contiguous()
                     .flatten(start_dim=0, end_dim=2)
                 )
+            elif getattr(self, "_chunk_sort", None) is not None:
+                from megatron.core.dragon.moe_chunk_sort import permute_rows
+
+                idx, inv = self._chunk_sort
+                self._chunk_sort = None
+                hidden_states = permute_rows(hidden_states, inv, idx)
             else:
                 hidden_states, _ = sort_chunks_by_idxs(
                     hidden_states,
@@ -926,6 +945,17 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             < self.cuda_sync_point_priority[self.cuda_sync_point]
         ):
             self.cuda_sync_point = point
+
+    def _idx_sort(self) -> bool:
+        """Dragon index-based chunk sort: device split sizes (permute fusion), no drop/pad."""
+        from megatron.core.dragon.moe_chunk_sort import IDX_SORT
+
+        return (
+            IDX_SORT
+            and self.config.moe_permute_fusion
+            and isinstance(self.num_global_tokens_per_local_expert, torch.Tensor)
+            and self.num_global_tokens_per_local_expert.is_cuda
+        )
 
     def _maybe_dtoh_and_synchronize(
         self, point: str, tokens_per_expert: Optional[torch.Tensor] = None
