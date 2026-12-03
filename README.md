@@ -33,7 +33,7 @@ This branch (`dragon-v0.20.1-gb300`) is the Dragon / Olala port to Megatron core
 | MoE experts | `DRAGON_QUACK_EXPERTS=1` (default) | Routed experts on Quack varlen grouped GEMMs (SonicMoE-style, see below): **-9% step (bench), -15% on real data, -22 GB** vs the TE grouped tensor |
 | MoE grouped GEMM | `--moe-use-grouped-tensor` | TE's native grouped GEMM (one cuBLASLt kernel, CUDA split sizes) instead of a loop of per-expert GEMMs (the expert wgrad was 128 tiny GEMMs per layer and microbatch): **-8.6% step time** at 32k, +1 GB, same losses. Only used with `DRAGON_QUACK_EXPERTS=0` (and the fp8 / fallback cases) |
 | Python GC | `--manual-gc --manual-gc-interval 100` | Python's automatic GC paused the training loop at random steps (7-8.7 s steps instead of ~5 s): **-9% mean step time** on top of the grouped GEMM |
-| Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12 |
+| Recompute | <= 32k: none; > 32k: `--recompute-granularity full --recompute-method block --recompute-num-layers 8` | At 32k, no recompute fits (161 GB peak) and is **-6%** once the GC spikes are gone. At 64k with the TE experts, 8 recomputed layers fit with the chunked LCE (~236 GB peak at EP4) and are ~7% faster than 12. **With the Quack experts, 64k fits without recompute** (`RECOMPUTE=none`: 237 GB peak, bench): 4.48 s vs 4.58 s (block 4, 222 GB) and 4.72 s (block 8, 200 GB) per 524k-token step, **-5%**; check the peak on real data (routing imbalance) before using it |
 | Attention | `--dragon-core-attention fa4` | FlashAttention-4 core attention |
 | Loss | `--quack-chunked-lce` | Chunked linear + cross entropy: the logits are never materialized (~40 GB freed) |
 | Optimizer | `--bf16 --use-distributed-optimizer --overlap-grad-reduce --overlap-param-gather` | |
@@ -107,7 +107,7 @@ than the settings above and incompatible with block recompute), activation offlo
 `--overlap-dispatch-backward-with-experts-wgrad` (neutral), MXFP8 on the MoE experts
 (`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-mlp-only`: 5.75 s vs 4.78 s per step at 32k, +20%: the quantize /
 transpose kernels cost more than the expert GEMMs save at this size). `--micro-batch-size` must stay 1 with packed
-SFT data (the collate cannot stack packs with different document counts).
+SFT data (the collate cannot stack packs with different document counts). Larger microbatches would not help much anyway: at equal tokens per step (bench, Quack experts, same node), 64k x 8 runs 4.48 s vs 4.33 s for 32k x 16 (+3.6%, the synthetic 64k packs hold longer documents: 380 vs 373 TFLOP/s/GPU, i.e. at best ~2% from fewer launches per token).
 
 **Quack experts and precision-aware optimizer** (32k, 1 node, EP4, same node; real data = finetune from the base
 checkpoint, 40 iterations, losses equal to 1e-4 at every iteration):
