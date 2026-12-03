@@ -160,6 +160,44 @@ class Range:
         return self.end - self.start
 
 
+
+def _grouped_param_members(model_param, param_to_sharded_metadata):
+    """Model sharded tensors tiling a TE single grouped weight (GroupedTensor), in flattening order.
+
+    TEGroupedLinear checkpoints a single grouped weight as its per-GEMM members (the same keys as
+    per-expert weights); the members are views of the grouped storage, matched here by address (the
+    split may create new tensor objects). Returns None if the parameter is not a grouped weight;
+    raises if it is one but its members do not tile its storage back to back."""
+    data = getattr(model_param, "rowwise_data", None)
+    if data is None or getattr(model_param, "num_tensors", None) is None:
+        return None
+    base, es, numel = data.data_ptr(), data.element_size(), model_param.numel()
+    found = {}
+    for t in param_to_sharded_metadata:
+        if not isinstance(t, torch.Tensor) or t is model_param or t.device != data.device:
+            continue
+        try:
+            p = t.data_ptr()
+        except Exception:
+            continue
+        if base <= p < base + numel * es and t.dtype == data.dtype:
+            found[p] = t
+    members, off = [], 0
+    for p in sorted(found):
+        t = found[p]
+        if p != base + off * es or not t.is_contiguous():
+            break
+        members.append(t)
+        off += t.numel()
+    if off != numel:
+        raise ValueError(
+            f"Grouped weight {tuple(model_param.shape)} (num_tensors={model_param.num_tensors}): its "
+            f"checkpoint members do not tile its storage ({len(found)} tensors in range, "
+            f"{off}/{numel} elements tiled from the start). Hint: {KEEP_VARS_HINT}"
+        )
+    return members
+
+
 class DistributedOptimizer(MixedPrecisionOptimizer):
     """Optimizer that shards state across data-parallel ranks.
 
@@ -1959,6 +1997,40 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     param_world_end,
                     bucket_id,
                 ) in buffer.param_index_map.items():
+                    if model_param not in param_to_sharded_metadata:
+                        members = _grouped_param_members(model_param, param_to_sharded_metadata)
+                        if members is not None:
+                            # Dragon: a TE single grouped weight is checkpointed as its per-GEMM members
+                            # (the same keys as per-expert weights): one state entry per member.
+                            padding_adjustment = cumulative_padding_stripped[bucket_id]
+                            start = param_world_start - padding_adjustment
+                            tensors = {}
+                            for state_key in world_tensor_keys:
+                                if state_key in ('step', 'numel_unpadded'):
+                                    continue
+                                entries, off = [], start
+                                for member in members:
+                                    md = param_to_sharded_metadata[member]
+                                    n = member.numel()
+                                    state_ten = world_tensors[state_key][off : off + n].reshape(
+                                        md.data.shape
+                                    )
+                                    off += n
+                                    kw = dict(
+                                        key=f'{prefix}.{state_key}.{md.key}',
+                                        data=state_ten,
+                                        dtype=state_ten.dtype,
+                                        replica_id=md.replica_id,
+                                    )
+                                    if isinstance(md, ShardedTensorFactory):
+                                        kw.pop('dtype')
+                                    entries.append(replace(md, **kw))
+                                    entries[-1].validate_metadata_integrity()
+                                assert off - start == param_world_end - param_world_start
+                                tensors[state_key] = entries
+                            model_space_state[param_idx] = tensors
+                            param_idx += 1
+                            continue
                     try:
                         sharded_metadata = param_to_sharded_metadata[model_param]
                     except KeyError as e:
@@ -2595,6 +2667,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         if k == "step":
                             # Handle torch Adam "step" state separately.
                             continue
+                        if isinstance(v, (list, tuple)):  # grouped weight: per-member entries, in order
+                            v = torch.cat([t.flatten() for t in v])
                         v_flat = v.flatten()
                         v_flat = v_flat[
                             param_range_map["param"].start : param_range_map["param"].end
