@@ -580,9 +580,18 @@ class FastMamba3(MegatronModule):
         z, x, dt, A, trap = _SplitZXDtATrap.apply(per_head, self.headdim)
 
         nbc = self.ngroups*self.mimo_dim*self.d_state
-        B, C, angle = _SplitLastDim.apply(BCangle, (nbc, nbc, BCangle.shape[-1] - 2 * nbc))
-        B = rearrange(B, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
-        C = rearrange(C, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
+        n_ang = BCangle.shape[-1] - 2 * nbc
+        from megatron.core.dragon.mamba3_bc import fused_bc, fused_bc_ok
+
+        # one Triton kernel fwd / bwd for split + B / C RMSNorm + layout + fp32 angles (megatron/core/dragon/mamba3_bc.py)
+        fused_bc_path = (not self.config.sequence_parallel and self.ngroups == 1 and self.config.normalization == "RMSNorm"
+                         and getattr(self.B_norm, "weight", None) is not None
+                         and getattr(self.C_norm, "weight", None) is not None
+                         and fused_bc_ok(BCangle, self.mimo_dim, self.d_state, n_ang))
+        if not fused_bc_path:
+            B, C, angle = _SplitLastDim.apply(BCangle, (nbc, nbc, n_ang))
+            B = rearrange(B, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
+            C = rearrange(C, "l b (G r n) -> l b r G n", G=self.ngroups, r=self.mimo_dim)
         nvtx_range_pop(suffix="M3_input_proj")
 
         from megatron.core.dragon.mamba3_adt import FUSED_ADT, HAVE_TRITON as _HAVE_ADT, fused_adt
@@ -598,26 +607,31 @@ class FastMamba3(MegatronModule):
             ADT = _A * dt
 
         nvtx_range_push(suffix="M3_mimo_BC_norm")
-        B = self.B_norm(B)
-        C = self.C_norm(C)
+        if fused_bc_path:
+            # B, C: (1, L, r, G, n) normalized; angle: (1, L, 1, S) fp32
+            B, C, angle = fused_bc(BCangle, self.B_norm.weight, self.C_norm.weight, self.mimo_dim, self.d_state,
+                                   n_ang, self.config.layernorm_epsilon, self.config.layernorm_zero_centered_gamma)
+        else:
+            B = self.B_norm(B)
+            C = self.C_norm(C)
 
-        if self.config.sequence_parallel:
-            B = gather_from_sequence_parallel_region(B, group=self.pg_collection.tp)
-            C = gather_from_sequence_parallel_region(C, group=self.pg_collection.tp)
-            angle = gather_from_sequence_parallel_region(angle, group=self.pg_collection.tp)
+            if self.config.sequence_parallel:
+                B = gather_from_sequence_parallel_region(B, group=self.pg_collection.tp)
+                C = gather_from_sequence_parallel_region(C, group=self.pg_collection.tp)
+                angle = gather_from_sequence_parallel_region(angle, group=self.pg_collection.tp)
 
-        B = _canon_strides(rearrange(B, "l b r G n -> b l r G n"))
-        C = _canon_strides(rearrange(C, "l b r G n -> b l r G n"))
+            B = _canon_strides(rearrange(B, "l b r G n -> b l r G n"))
+            C = _canon_strides(rearrange(C, "l b r G n -> b l r G n"))
+
+            # Public kernel applies the angle cumsum internally (varlen-aware), so we
+            # pass RAW angles (no external angle_dt).
+            # fp32 before the head broadcast: one materialized copy instead of two (bf16 expand, then fp32 cast);
+            # the backward sums the head gradients in fp32 before the bf16 cast
+            angle = angle.transpose(0, 1).to(torch.float32) # (B, L, S)
+            # broadcast over the heads as a view: mamba_ssm's sm100 kernels read it in place (older mamba_ssm, or
+            # the TileLang path, materialize it with .contiguous() as before)
+            angle = angle.contiguous().unsqueeze(-2) # (B, L, 1, S)
         nvtx_range_pop(suffix="M3_mimo_BC_norm")
-
-        # Public kernel applies the angle cumsum internally (varlen-aware), so we
-        # pass RAW angles (no external angle_dt).
-        # fp32 before the head broadcast: one materialized copy instead of two (bf16 expand, then fp32 cast);
-        # the backward sums the head gradients in fp32 before the bf16 cast
-        angle = angle.transpose(0, 1).to(torch.float32) # (B, L, S)
-        # broadcast over the heads as a view: mamba_ssm's sm100 kernels read it in place (older mamba_ssm, or
-        # the TileLang path, materialize it with .contiguous() as before)
-        angle = angle.contiguous().unsqueeze(-2) # (B, L, 1, S)
         if not _ANGLES_HEAD_BROADCAST:  # older mamba_ssm: a stride-0 view over the heads
             angle = angle.expand(-1, -1, self.nheads_local_tp, -1) # (B, L, H, S)
 
@@ -665,7 +679,7 @@ class FastMamba3(MegatronModule):
         y = _CanonGradStrides.apply(y)
         nvtx_range_pop(suffix="M3_mimo_chunk_scan")
 
-        y = rearrange(y, "b l h p -> l b (h p)")
+        y = y.transpose(0, 1).reshape(y.shape[1], y.shape[0], -1)  # "b l h p -> l b (h p)" without einops' overhead
 
         y = self.output_norm(y)
 
