@@ -53,10 +53,11 @@ the last 20 of 25 steps; TFLOP/s counted per document with `seqlen_squared_sum`,
 | + deferred grad checks, fused geodesic (TE experts, other node) | 4.66 s (-21%) | 346 | 13.8% |
 | + Quack experts (`DRAGON_QUACK_EXPERTS=1`, same node as the line above) | 4.24 s (-28%) | 380 | 15.2% |
 | + multi-tensor optimizer copies, index-based MoE chunk sort (other node, ref 4.53 s) | 4.35 s | 371 | 14.8% |
-| + `--moe-single-grouped-weight` (`NVTE_GROUPED_LINEAR_SINGLE_PARAM=1`, same node as the line above) | **4.06 s (-31%, x1.46)** | **399** | **16.0%** |
+| + `--moe-single-grouped-weight` (`NVTE_GROUPED_LINEAR_SINGLE_PARAM=1`, same node as the line above) | 4.06 s (-31%, x1.46) | 399 | 16.0% |
+| + launch fusions, thin `TELinear` (`DRAGON_FAST_LINEAR`), fused Mamba-3 B / C prologue (`DRAGON_M3_FUSED_BC`) (other node) | **3.87 s (-34%, x1.53)** | **422** | **16.9%** |
 
-Throughput: GBS 16 x 32k = 524k tokens per step on 4 GPUs, i.e. 22.2k tokens/s/GPU before, **32.3k tokens/s/GPU**
-now (bench), **33.3k tokens/s/GPU** on real SFT packs (3.93 s per step, 409 TFLOP/s/GPU, 16.4% MFU; 25.9k with the TE
+Throughput: GBS 16 x 32k = 524k tokens per step on 4 GPUs, i.e. 22.2k tokens/s/GPU before, **33.8k tokens/s/GPU**
+now (bench), **33.8k tokens/s/GPU** on real SFT packs (3.88 s per step, 416 TFLOP/s/GPU, 16.6% MFU; 25.9k with the TE
 experts, 5.06 s).
 
 Also in this branch: the DDP NaN / Inf grad checks (`--check-for-nan-in-loss-and-grad`, on by default) are validated
