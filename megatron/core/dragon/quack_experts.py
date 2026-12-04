@@ -45,9 +45,48 @@ try:
             y = tl.load(Y + r * stride_y + cols, mask=mask).to(tl.float32)
             tl.store(Y + r * stride_y + cols, (y * p).to(Y.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _small_wgrad_kernel(A, B, C, CU, KD, N, s_ak, s_am, s_bm, s_bn, s_ce, s_ck, s_cn,
+                            BK: tl.constexpr, BN: tl.constexpr, BT: tl.constexpr):
+        """C[e] += A[:, seg_e] @ B[seg_e, :] in fp32 (seg_e = CU[e]:CU[e+1]); one program per (C tile, expert)."""
+        e = tl.program_id(1)
+        n_tiles_n = tl.cdiv(N, BN)
+        rk = (tl.program_id(0) // n_tiles_n) * BK + tl.arange(0, BK)
+        rn = (tl.program_id(0) % n_tiles_n) * BN + tl.arange(0, BN)
+        t0 = tl.load(CU + e)
+        t1 = tl.load(CU + e + 1)
+        if t1 > t0:
+            acc = tl.zeros((BK, BN), dtype=tl.float32)
+            for t in range(t0, t1, BT):
+                rt = t + tl.arange(0, BT)
+                a = tl.load(A + rk[:, None] * s_ak + rt[None, :].to(tl.int64) * s_am,
+                            mask=(rk[:, None] < KD) & (rt[None, :] < t1), other=0.0)
+                b = tl.load(B + rt[:, None].to(tl.int64) * s_bm + rn[None, :] * s_bn,
+                            mask=(rt[:, None] < t1) & (rn[None, :] < N), other=0.0)
+                acc = tl.dot(a, b, acc)
+            cp = C + e.to(tl.int64) * s_ce + rk[:, None] * s_ck + rn[None, :] * s_cn
+            m = (rk[:, None] < KD) & (rn[None, :] < N)
+            tl.store(cp, tl.load(cp, mask=m) + acc, mask=m)
+
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
+
+# Quack's varlen-K GEMM (the expert weight gradients) intermittently hits an illegal address when only a few
+# tokens are routed to the rank (1-129 tokens seen, e.g. 1 token on 1 of 64 experts; never with >= 1000), depending
+# on the memory layout and the preceding calls. Below SMALL_WGRAD_M routed tokens the weight gradients use the
+# small Triton kernel above instead (fp32 accumulation into the same buffers, cu_seqlens read on the device).
+SMALL_WGRAD_M = int(os.environ.get("DRAGON_QUACK_SMALL_WGRAD_M", "1024"))
+
+
+def _small_wgrad_(out: torch.Tensor, A: torch.Tensor, B: torch.Tensor, cu: torch.Tensor):
+    """out[e] (fp32 [E, KD, N]) += A[:, seg_e] @ B[seg_e, :] for A [KD, M], B [M, N] (any strides)."""
+    E, KD, N = out.shape
+    BK, BN, BT = 64, 64, 32
+    grid = (triton.cdiv(KD, BK) * triton.cdiv(N, BN), E)
+    _small_wgrad_kernel[grid](A, B, out, cu, KD, N, A.stride(0), A.stride(1), B.stride(0), B.stride(1),
+                              out.stride(0), out.stride(1), out.stride(2), BK=BK, BN=BN, BT=BT, num_warps=4)
+    return out
 
 
 def _scale_rows_(y: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
@@ -94,18 +133,26 @@ def _accumulate_wgrad(params: List[torch.Tensor], grad: torch.Tensor, A: torch.T
     gradient-accumulation fusion is on (returns dummy grads), else returned as per-param grads."""
     from quack.gemm_interface import gemm, gemm_add_inplace
 
+    small = HAVE_TRITON and A.shape[-1] < SMALL_WGRAD_M
+    shape = (len(params), A.shape[0], B.shape[1])
+
+    def fresh():
+        if small:
+            return _small_wgrad_(torch.zeros(shape, dtype=torch.float32, device=A.device), A, B, cu)
+        return gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
+
     if all(hasattr(p, "main_grad") and p.main_grad is not None for p in params):
         view = _contiguous_view([p.main_grad for p in params])
-        if view is not None:
+        if view is not None and small and view.dtype == torch.float32:
+            _small_wgrad_(view, A, B, cu)
+        elif view is not None and not small:
             gemm_add_inplace(A, B, view, cu_seqlens_k=cu, tuned=TUNED)
         else:
-            g = gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
-            torch._foreach_add_([p.main_grad for p in params], list(g.unbind(0)))
+            torch._foreach_add_([p.main_grad for p in params], list(fresh().unbind(0)))
         for p in params:
             p.grad_added_to_main_grad = True
         return [_dummy_grad(p) for p in params]
-    g = gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
-    return [gi.to(p.dtype) for gi, p in zip(g.unbind(0), params)]
+    return [gi.to(p.dtype) for gi, p in zip(fresh().unbind(0), params)]
 
 
 def _grouped_view(p: torch.Tensor, E: int) -> torch.Tensor:
@@ -118,11 +165,21 @@ def _accumulate_wgrad_grouped(p: torch.Tensor, A: torch.Tensor, B: torch.Tensor,
     """Weight gradient of a single grouped weight: one varlen-K GEMM into its main_grad."""
     from quack.gemm_interface import gemm, gemm_add_inplace
 
+    small = HAVE_TRITON and A.shape[-1] < SMALL_WGRAD_M
     if getattr(p, "main_grad", None) is not None:
-        gemm_add_inplace(A, B, p.main_grad.view(E, -1, p.shape[-1]), cu_seqlens_k=cu, tuned=TUNED)
+        mg = p.main_grad.view(E, -1, p.shape[-1])
+        if small and mg.dtype == torch.float32:
+            _small_wgrad_(mg, A, B, cu)
+        elif small:
+            mg.add_(_small_wgrad_(torch.zeros(mg.shape, dtype=torch.float32, device=A.device), A, B, cu))
+        else:
+            gemm_add_inplace(A, B, mg, cu_seqlens_k=cu, tuned=TUNED)
         p.grad_added_to_main_grad = True
         return _dummy_grad(p)
-    g = gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
+    if small:
+        g = _small_wgrad_(torch.zeros((E, A.shape[0], B.shape[1]), dtype=torch.float32, device=A.device), A, B, cu)
+    else:
+        g = gemm(A, B, cu_seqlens_k=cu, out_dtype=torch.float32, tuned=TUNED)
     return g.to(p.dtype).view(p.shape)
 
 
